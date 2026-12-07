@@ -23,6 +23,14 @@ use tracing::{debug, error, info, trace, warn};
 const MAX_WORKERS: usize = 16;
 const BATCH_REQUEST_SIZE: usize = 64;
 const CHANNEL_BUFFER_SIZE: usize = 1_024;
+// SwapSha: whole blocks per getblock request, and blocks queued ahead of the
+// scan, during a rescan. Upstream used the two sizes above here too: after a
+// month offline that is hundreds of MB of block hex per request, held by the
+// node and by this process at once, which froze a 12 GB home server (Dec 7,
+// 2026). On a pruned node each old block also comes from peers through the
+// RPC proxy.
+const BLOCK_BATCH_SIZE: usize = 4;
+const BLOCK_CHANNEL_BUFFER_SIZE: usize = 8;
 
 const BTC_KVB_SAT_VBYTE_FACTOR: u64 = 100_000;
 
@@ -437,42 +445,44 @@ impl Client for ChainClient {
         });
 
         let self_cp = self.clone();
-        let (tx_block, mut rx_block) = tokio::sync::mpsc::channel(CHANNEL_BUFFER_SIZE);
+        let (tx_block, mut rx_block) = tokio::sync::mpsc::channel(BLOCK_CHANNEL_BUFFER_SIZE);
         tokio::spawn(async move {
-            loop {
+            'batches: loop {
                 let blockhashes = match rx_blockhash.recv().await {
                     Some(blockhashes) => blockhashes,
                     None => break,
                 };
 
-                let blocks = match self_cp
-                    .client
-                    .request_batch::<String>(
-                        "getblock",
-                        &blockhashes
-                            .iter()
-                            .map(|(_, hash)| vec![RpcParam::Str(hash), RpcParam::Int(0)])
-                            .collect::<Vec<_>>(),
-                    )
-                    .await
-                {
-                    Ok(blocks) => blocks,
-                    Err(err) => {
-                        error!("Failed to get blocks: {}", err);
-                        break;
-                    }
-                };
-
-                for ((height, _), block) in blockhashes.into_iter().zip(blocks) {
-                    match block {
-                        Ok(block) => {
-                            if let Err(err) = tx_block.send((height, block)).await {
-                                error!("Failed to send block to channel: {}", err);
-                                break;
-                            }
-                        }
+                for chunk in blockhashes.chunks(BLOCK_BATCH_SIZE) {
+                    let blocks = match self_cp
+                        .client
+                        .request_batch::<String>(
+                            "getblock",
+                            &chunk
+                                .iter()
+                                .map(|(_, hash)| vec![RpcParam::Str(hash), RpcParam::Int(0)])
+                                .collect::<Vec<_>>(),
+                        )
+                        .await
+                    {
+                        Ok(blocks) => blocks,
                         Err(err) => {
-                            error!("Failed to get block: {}", err);
+                            error!("Failed to get blocks: {}", err);
+                            break 'batches;
+                        }
+                    };
+
+                    for ((height, _), block) in chunk.iter().zip(blocks) {
+                        match block {
+                            Ok(block) => {
+                                if let Err(err) = tx_block.send((*height, block)).await {
+                                    error!("Failed to send block to channel: {}", err);
+                                    break 'batches;
+                                }
+                            }
+                            Err(err) => {
+                                error!("Failed to get block: {}", err);
+                            }
                         }
                     }
                 }
