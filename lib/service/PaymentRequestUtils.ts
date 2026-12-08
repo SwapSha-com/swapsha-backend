@@ -8,6 +8,11 @@ import type { Currency } from '../wallet/WalletManager';
 class PaymentRequestUtils {
   private prefixes = new Map<string, string>([
     ['BTC', 'bitcoin'],
+    // SwapSha D58: SHA-256 chain lockups use the bitcoin: URI scheme too, the
+    // one every wallet on either chain reads. It is a protocol identifier,
+    // never shown as a chain name (D27). Without it a SHA256 chain swap had
+    // no bip21, and the swap page refuses a lockup without one.
+    ['SHA256', 'bitcoin'],
     ['LTC', 'litecoin'],
     [ElementsClient.symbol, 'liquidnetwork'],
   ]);

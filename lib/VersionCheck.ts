@@ -78,9 +78,11 @@ class VersionCheck {
   > = {
     [ChainClient.serviceName]: {
       minimal: 230000,
-      // SwapSha: the SHA-256 Companion runs Knots-sha256 31.2
-      // (31.2.knots-sha256.20261031, CLIENT_VERSION 310200); Boltz stops at 31.1
-      maximal: 310200,
+      // SwapSha: the SHA-256 Companion runs Knots-sha256 32.1 since its
+      // Nov 30 release (/Satoshi:32.1.0/KnotsSHA256:20261130/, CLIENT_VERSION
+      // 320100; 31.2 before). Only a log line depends on it (Boltz.ts
+      // connectChainClient); Boltz stops at 31.1
+      maximal: 320100,
     },
     [ClnClient.serviceName]: {
       minimal: '26.04',
@@ -92,8 +94,9 @@ class VersionCheck {
     },
     [LndClient.serviceName]: {
       minimal: '0.19.0',
-      // SwapSha: Lightning Fork 0.21.6-beta-blake2b.23 (D16, D23)
-      maximal: '0.21.6',
+      // SwapSha: Lightning Fork 0.21.8-beta-blake2b.24.6 on Mike's Start9
+      // (0.21.6-beta-blake2b.23 at D16, D23)
+      maximal: '0.21.8',
     },
   };
 

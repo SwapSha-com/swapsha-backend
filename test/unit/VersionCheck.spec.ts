@@ -32,17 +32,28 @@ describe('VersionCheck', () => {
 
   test.each([
     ['Knots 29.5 (BLAKE2b, Bitcoin Knots on StartOS)', 290500],
-    ['Knots-sha256 31.2 (the SHA-256 Companion)', 310200],
+    ['Knots-sha256 31.2 (the SHA-256 Companion until Nov 30)', 310200],
+    ['Knots-sha256 32.1 (the SHA-256 Companion since Nov 30)', 320100],
   ])('accepts SwapSha node %s', (_, version) => {
     expect(() =>
       VersionCheck.checkChainClientVersion('BTC', version),
     ).not.toThrow();
   });
 
-  test('still refuses a chain client newer than 31.2', () => {
+  test('still refuses a chain client newer than 32.1', () => {
     expect(() =>
-      VersionCheck.checkChainClientVersion('SHA256', 310300),
-    ).toThrow('unsupported SHA256 Core version: 310300');
+      VersionCheck.checkChainClientVersion('SHA256', 320200),
+    ).toThrow('unsupported SHA256 Core version: 320200');
+  });
+
+  test('accepts the Lightning Fork release on the Start9', () => {
+    expect(() =>
+      VersionCheck.checkLightningVersion(
+        LndClient.serviceName,
+        'BTC',
+        '0.21.8-beta-blake2b.24.6 commit=v0.21.8-beta-blake2b.24.6',
+      ),
+    ).not.toThrow();
   });
 
   test('should check version of LND clients', () => {

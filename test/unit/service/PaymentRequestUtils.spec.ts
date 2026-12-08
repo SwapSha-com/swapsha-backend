@@ -54,6 +54,16 @@ describe('PaymentRequestUtils', () => {
     );
   });
 
+  // SwapSha D58: SHA-256 chain lockups get a bitcoin: link as well
+  test('should encode a SHA256 BIP21 with the bitcoin scheme', () => {
+    const address =
+      'bc1pgh7rg09n0wxgyuldq9se5eqyuj5ugpkjsu6uw3ycwxujhtv9u9esexx5q2';
+
+    const encoded = pru.encodeBip21('SHA256', address, 60_000);
+    expect(encoded).toEqual(`bitcoin:${address}?amount=0.0006`);
+    expect(decodeBip21(encoded!).address).toEqual(address);
+  });
+
   test('should not encode BIP-21 with scientific notation', () => {
     const address = 'bcrt1qxmhp6s7j2n6ffkymnkrtxnxyf40l37h2g3pwlk';
     expect(pru.encodeBip21('BTC', address, 42)).toEqual(
