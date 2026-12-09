@@ -1,6 +1,6 @@
 import type { IChainClient } from '../chain/ChainClient';
 import { classifyCoin, rememberUnique, seededMemo } from './ProviderCoins';
-import { rememberTransaction } from './PrunedHistory';
+import { type WalkStop, rememberTransaction } from './PrunedHistory';
 import { isBlake2bCurrency } from './SighashMode';
 
 /**
@@ -26,6 +26,72 @@ import { isBlake2bCurrency } from './SighashMode';
  * exists on its own chain only.
  */
 
+/**
+ * Patch 0068: blocks that must be left before the swap's timeout on the
+ * sending chain when the checks end, or SwapSha does not lock. With fewer,
+ * the user has little or no time to claim before SwapSha may refund itself.
+ */
+export const MIN_BLOCKS_LEFT_TO_LOCK = 3;
+
+/** Patch 0068: how often the lock window's chain height is read */
+export const LOCK_WINDOW_POLL_MS = 30_000;
+
+export type ReplayCheckOptions = {
+  /**
+   * Asked between the walk's steps; a reason stops it and refuses the
+   * lockup. SwapSha passes the swap's lock window (watchLockWindow).
+   */
+  stop?: WalkStop;
+  /** Told of every transaction the walk visits (progress log) */
+  onVisit?: (txid: string, count: number) => void;
+  /** Told why a lockup it passes exists on its own chain only */
+  onProof?: (proof: string) => void;
+};
+
+/**
+ * Patch 0068: the D18 check may take as long as the swap can still be
+ * locked. Seen on mainnet on Dec 8: the walk of a lockup whose history went
+ * back through an exchange withdrawal took 1 hour 37 minutes and then proved
+ * it, with the swap's window still open, so a fixed time limit would have
+ * refused a good swap. Instead the sending chain's height is read every
+ * LOCK_WINDOW_POLL_MS, and the walk stops once fewer than
+ * MIN_BLOCKS_LEFT_TO_LOCK blocks would be left before the swap's timeout.
+ *
+ * The walk still holds the chain swap lock while it runs (D59: before
+ * SwapSha is public, no swap may wait on another swap's check).
+ */
+export const watchLockWindow = (
+  sendingChain: IChainClient,
+  timeoutBlockHeight: number,
+  intervalMs = LOCK_WINDOW_POLL_MS,
+) => {
+  let closed: string | undefined;
+
+  const poll = async () => {
+    try {
+      const { blocks } = await sendingChain.getBlockchainInfo();
+      const left = timeoutBlockHeight - blocks;
+      if (left < MIN_BLOCKS_LEFT_TO_LOCK) {
+        closed = `the swap can no longer be locked in time: ${left} ${sendingChain.symbol} block(s) left before its timeout at ${timeoutBlockHeight}, at least ${MIN_BLOCKS_LEFT_TO_LOCK} needed`;
+      }
+    } catch {
+      // The next poll tries again; the check after the walk reads the
+      // height once more before anything is locked
+    }
+  };
+
+  const timer = setInterval(() => {
+    void poll();
+  }, intervalMs);
+  timer.unref?.();
+
+  return {
+    stop: (() => closed) as WalkStop,
+    poll,
+    close: () => clearInterval(timer),
+  };
+};
+
 let forkHeight: number | undefined;
 
 /** Set once at startup, from the BLAKE2b node's deployment info. */
@@ -42,6 +108,7 @@ export const checkLockupReplay = async (
   lockupTransactionHex: string,
   otherChain: IChainClient,
   ownChain?: IChainClient,
+  options: ReplayCheckOptions = {},
 ): Promise<string | undefined> => {
   const other = otherChain.symbol;
 
@@ -87,13 +154,21 @@ export const checkLockupReplay = async (
       forkHeight,
       blocks,
       lockupTransactionId,
-      { isBlake2b: isBlake2bCurrency(ownChain.symbol), other: otherChain },
+      {
+        isBlake2b: isBlake2bCurrency(ownChain.symbol),
+        other: otherChain,
+        stop: options.stop,
+        onVisit: options.onVisit,
+      },
       memo,
     );
     rememberUnique(ownChain.symbol, memo);
     if (verdict === 'shared') {
       return `user lockup ${lockupTransactionId} is replayable onto the ${other} chain once its ancestry is replayed: ${why}`;
     }
+    options.onProof?.(
+      `the ${other} node rejected it (${reason === '' ? 'no reason given' : reason}), and ${why}`,
+    );
   } catch (error) {
     return `user lockup ${lockupTransactionId}: ${(error as Error).message ?? error}`;
   }

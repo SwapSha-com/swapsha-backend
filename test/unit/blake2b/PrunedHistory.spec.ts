@@ -3,12 +3,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { ChainIdentityError } from '../../../lib/blake2b/ChainIdentity';
 import {
+  FILTER_BATCH,
+  WalkStopped,
   fetchTransaction,
   isNotHere,
   knownTransaction,
   localCopy,
   rememberTransaction,
   resetKnownTransactions,
+  scanFilters,
   setSeenFile,
   txidOfHex,
 } from '../../../lib/blake2b/PrunedHistory';
@@ -432,5 +435,35 @@ describe('PrunedHistory (D38)', () => {
       expect(() => restart()).not.toThrow();
       expect(knownTransaction('SHA256', SEGWIT_TXID)).toBeUndefined();
     });
+  });
+});
+
+describe('patch 0068: stopping the block filter search', () => {
+  // A P2WPKH spend: the search looks for the script of this public key
+  const spends = {
+    txinwitness: [`30${'11'.repeat(70)}01`, `02${'22'.repeat(32)}`],
+  };
+
+  test('stops with a WalkStopped once told to', async () => {
+    const rpc = jest.fn();
+    const client = {
+      symbol: 'SHA256',
+      rpc,
+      getBlockhash: jest.fn(),
+    } as unknown as IChainClient;
+
+    const search = scanFilters(client, 'aa'.repeat(32), {
+      child: { txid: 'bb'.repeat(32), input: 0, height: 979_000, spends },
+      floor: 961_640,
+      stop: () => 'window closed',
+    });
+    await expect(search).rejects.toBeInstanceOf(WalkStopped);
+    await expect(search).rejects.toThrow('window closed');
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
+  test('asks for a few filters at a time', () => {
+    // Two requests per height must stay below the node's RPC work queue
+    expect(FILTER_BATCH * 2).toBeLessThanOrEqual(16);
   });
 });

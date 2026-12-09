@@ -14,6 +14,20 @@ import { ChainIdentityError } from './ChainIdentity';
 export class UnprovableError extends ChainIdentityError {}
 
 /**
+ * SwapSha (patch 0068): an ancestry walk was told to stop, for the D18
+ * check because the swap could no longer be locked in time. The caller
+ * refuses, as for any coin it cannot prove. Not an UnprovableError: the
+ * walk must end, not skip to the next input.
+ */
+export class WalkStopped extends ChainIdentityError {}
+
+/**
+ * Patch 0068: asked between the steps of a walk. A reason means stop now;
+ * undefined means go on.
+ */
+export type WalkStop = () => string | undefined;
+
+/**
  * D38: finding transactions on a node that has no txindex.
  *
  * The SHA-256 Companion on StartOS is pruned and cannot run txindex, so
@@ -267,6 +281,7 @@ const inBlock = async (
   client: IChainClient,
   txid: string,
   blockhash: string,
+  stop?: WalkStop,
 ): Promise<RawTransaction | undefined> => {
   const rpc = rpcOf(client);
   if (rpc === undefined) return undefined;
@@ -286,7 +301,9 @@ const inBlock = async (
       if (isNotHere(error)) return undefined;
       throw error;
     }
-    if (!(await fetchBlockFromPeer(rpc, blockhash))) return undefined;
+    if (!(await fetchBlockFromPeer(rpc, blockhash, stop))) {
+      return undefined;
+    }
     try {
       tx = await read();
     } catch (retry) {
@@ -307,8 +324,15 @@ const inBlock = async (
 
 const PEER_FETCH_WAIT_MS = 15_000;
 
-/** True once the block is on disk again. Needs a peer that has it. */
-const fetchBlockFromPeer = async (rpc: Rpc, blockhash: string) => {
+/**
+ * True once the block is on disk again. Needs a peer that has it. Stops
+ * asking further peers once `stop` gives a reason.
+ */
+const fetchBlockFromPeer = async (
+  rpc: Rpc,
+  blockhash: string,
+  stop?: WalkStop,
+) => {
   let peers: { id: number; servicesnames?: string[] }[];
   try {
     peers = await rpc('getpeerinfo');
@@ -317,6 +341,7 @@ const fetchBlockFromPeer = async (rpc: Rpc, blockhash: string) => {
   }
   const full = peers.filter((p) => p.servicesnames?.includes('NETWORK'));
   for (const peer of full.length > 0 ? full : peers) {
+    if (stop?.() !== undefined) return false;
     try {
       await rpc('getblockfrompeer', [blockhash, peer.id]);
     } catch {
@@ -467,6 +492,11 @@ export type FetchHints = {
   vout?: number;
   /** Lowest height worth searching (the fork, for SHA-256-only history) */
   floor?: number;
+  /**
+   * Patch 0068: asked between block filter batches; a reason ends the
+   * search with a WalkStopped
+   */
+  stop?: WalkStop;
 };
 
 /** Blocks to try around a height worked out from a tip that may have moved */
@@ -531,7 +561,10 @@ const filterCache = new Map<string, string>();
 const FILTER_CACHE_MAX = 4_000;
 /** At most this many blocks are searched for one transaction */
 export const MAX_FILTER_SCAN = 50_000;
-const FILTER_BATCH = 25;
+// Patch 0068: was 25. Each height takes two requests (block hash, filter),
+// so 25 at once sent 50 and could overrun the node's RPC work queue
+// ("Work queue depth exceeded"), which ended the search as "not found".
+export const FILTER_BATCH = 8;
 
 /**
  * Search the BIP158 filters from the spender's block down to `floor` for the
@@ -577,6 +610,12 @@ export const scanFilters = async (
 
   try {
     for (let high = top; high >= floor; high -= FILTER_BATCH) {
+      const stopReason = hints.stop?.();
+      if (stopReason !== undefined) {
+        throw new WalkStopped(
+          `${client.symbol}: the ancestry check stopped while searching block filters for ${txid} at height ${high}: ${stopReason}`,
+        );
+      }
       const heights: number[] = [];
       for (let h = high; h > high - FILTER_BATCH && h >= floor; h--) {
         heights.push(h);
@@ -584,7 +623,7 @@ export const scanFilters = async (
       const matches = await Promise.all(heights.map(filterAt));
       for (const hash of matches) {
         if (hash === undefined) continue;
-        const tx = await inBlock(client, txid, hash);
+        const tx = await inBlock(client, txid, hash, hints.stop);
         if (tx !== undefined) {
           rememberTransaction(client.symbol, tx.hex, hash);
           return tx;

@@ -38,11 +38,14 @@ import {
 import { staleChainReason } from '../blake2b/ChainPace';
 import { quarantineSharedCoins } from '../blake2b/ProviderCoins';
 import {
+  MIN_BLOCKS_LEFT_TO_LOCK,
   checkLockupReplay,
   getReplayForkHeight,
   isReplayPair,
+  watchLockWindow,
 } from '../blake2b/ReplayGuard';
 import { isBlake2bCurrency } from '../blake2b/SighashMode';
+import { watchWalk } from '../blake2b/WalkProgress';
 import type ArkClient from '../chain/ArkClient';
 import type { IChainClient } from '../chain/ChainClient';
 import { LegacyReverseSwapOutputType, etherDecimals } from '../consts/Consts';
@@ -1316,63 +1319,122 @@ class SwapNursery extends TypedEventEmitter<SwapNurseryEvents> {
       lockupId !== undefined &&
       lockupId !== null
     ) {
-      const replay = await checkLockupReplay(
-        lockupId,
-        await receivingClient.getRawTransaction(lockupId, {
-          vout: swap.receivingData.transactionVout,
-        }),
+      const lockupHex = await receivingClient.getRawTransaction(lockupId, {
+        vout: swap.receivingData.transactionVout,
+      });
+      // Patch 0068: the checks may run as long as the swap can still be
+      // locked with MIN_BLOCKS_LEFT_TO_LOCK blocks to spare, and no longer
+      const lockWindow = watchLockWindow(
         sendingCurrency.chainClient,
-        receivingClient,
+        swap.sendingData.timeoutBlockHeight,
       );
-      if (replay !== undefined) {
-        this.logger.error(
-          `Refusing to lock for Chain Swap ${swap.id}: ${replay}`,
+      try {
+        await lockWindow.poll();
+
+        // Patch 0068: the check can take an hour on a pruned node, and it
+        // holds the chain swap lock, so it says when it starts, how it is
+        // getting on, how it ended and, when it passes, why
+        this.logger.info(
+          `D18: checking that ${receivingSymbol} lockup ${lockupId} of Chain Swap ${swap.id} exists on its own chain only, for as long as at least ${MIN_BLOCKS_LEFT_TO_LOCK} ${swap.sendingData.symbol} blocks would be left before its timeout at ${swap.sendingData.timeoutBlockHeight}`,
         );
-        // failureReason is VARCHAR(255); the full reason is in the log above
-        const stored = `REPLAY_FLAGGED: ${replay}`;
-        await this.lockupFailed(
-          swap,
-          stored.length <= 255 ? stored : `${stored.slice(0, 252)}...`,
+        const progress = watchWalk(
+          (line) => this.logger.info(line),
+          `D18 check of Chain Swap ${swap.id}`,
         );
-        return;
+        let replay: string | undefined;
+        let proof: string | undefined;
+        let outcome = 'stopped by an error';
+        try {
+          replay = await checkLockupReplay(
+            lockupId,
+            lockupHex,
+            sendingCurrency.chainClient,
+            receivingClient,
+            {
+              stop: lockWindow.stop,
+              onVisit: progress.onVisit,
+              onProof: (found) => {
+                proof = found;
+              },
+            },
+          );
+          outcome = replay === undefined ? 'passed' : 'refused the lockup';
+        } finally {
+          const { visits, elapsedMs } = progress.stop();
+          this.logger.info(
+            `D18 check of Chain Swap ${swap.id} ${outcome} after ${visits} transaction(s) in ${Math.round(elapsedMs / 1000)}s${proof === undefined ? '' : `: ${proof}`}`,
+          );
+        }
+        if (replay !== undefined) {
+          this.logger.error(
+            `Refusing to lock for Chain Swap ${swap.id}: ${replay}`,
+          );
+          // failureReason is VARCHAR(255); the full reason is in the log above
+          const stored = `REPLAY_FLAGGED: ${replay}`;
+          await this.lockupFailed(
+            swap,
+            stored.length <= 255 ? stored : `${stored.slice(0, 252)}...`,
+          );
+          return;
+        }
+
+        // SwapSha D26 at lockup time: the startup guard cannot see deposits
+        // made while running. Quarantine any provider coin that could also
+        // exist on the other chain before the wallet picks coins.
+        const fork = getReplayForkHeight();
+        try {
+          if (fork === undefined) {
+            throw new Error('fork height unknown');
+          }
+          const { checked, quarantined } = await quarantineSharedCoins(
+            sendingCurrency.chainClient,
+            receivingClient,
+            fork,
+            {
+              isBlake2b: isBlake2bCurrency(swap.sendingData.symbol),
+              other: receivingClient,
+              // Patch 0068: this walk holds the chain swap lock too
+              stop: lockWindow.stop,
+            },
+          );
+          for (const coin of quarantined) {
+            this.logger.error(
+              `Quarantined ${swap.sendingData.symbol} provider coin ${coin.outpoint} (${coin.amount}) before lockup of Chain Swap ${swap.id}: ${coin.reason}. It is locked in the wallet; move it out.`,
+            );
+          }
+          if (checked > 0) {
+            this.logger.debug(
+              `${swap.sendingData.symbol} provider coins re-checked before lockup of Chain Swap ${swap.id}: ${checked} new transaction(s) walked`,
+            );
+          }
+        } catch (error) {
+          const reason = `PROVIDER_GUARD: cannot prove ${swap.sendingData.symbol} provider coins are unique: ${formatError(error)}`;
+          this.logger.error(
+            `Refusing to lock for Chain Swap ${swap.id}: ${reason}`,
+          );
+          await this.lockupFailed(
+            swap,
+            reason.length <= 255 ? reason : `${reason.slice(0, 252)}...`,
+          );
+          return;
+        }
+      } finally {
+        lockWindow.close();
       }
 
-      // SwapSha D26 at lockup time: the startup guard cannot see deposits
-      // made while running. Quarantine any provider coin that could also
-      // exist on the other chain before the wallet picks coins.
-      const fork = getReplayForkHeight();
-      try {
-        if (fork === undefined) {
-          throw new Error('fork height unknown');
-        }
-        const { checked, quarantined } = await quarantineSharedCoins(
-          sendingCurrency.chainClient,
-          receivingClient,
-          fork,
-          {
-            isBlake2b: isBlake2bCurrency(swap.sendingData.symbol),
-            other: receivingClient,
-          },
-        );
-        for (const coin of quarantined) {
-          this.logger.error(
-            `Quarantined ${swap.sendingData.symbol} provider coin ${coin.outpoint} (${coin.amount}) before lockup of Chain Swap ${swap.id}: ${coin.reason}. It is locked in the wallet; move it out.`,
-          );
-        }
-        if (checked > 0) {
-          this.logger.debug(
-            `${swap.sendingData.symbol} provider coins re-checked before lockup of Chain Swap ${swap.id}: ${checked} new transaction(s) walked`,
-          );
-        }
-      } catch (error) {
-        const reason = `PROVIDER_GUARD: cannot prove ${swap.sendingData.symbol} provider coins are unique: ${formatError(error)}`;
+      // Patch 0068: the window is read every 30 seconds during the checks;
+      // read it once more now. Locking this close to the swap's timeout
+      // would leave the user little or no time to claim before SwapSha may
+      // refund itself, so refuse instead; the user then refunds their
+      // lockup with SwapSha's help right away.
+      const { blocks } = await sendingCurrency.chainClient.getBlockchainInfo();
+      const blocksLeft = swap.sendingData.timeoutBlockHeight - blocks;
+      if (blocksLeft < MIN_BLOCKS_LEFT_TO_LOCK) {
+        const reason = `TIMEOUT_NEAR: ${blocksLeft} ${swap.sendingData.symbol} block(s) left before the swap's timeout at ${swap.sendingData.timeoutBlockHeight} when the checks ended; at least ${MIN_BLOCKS_LEFT_TO_LOCK} needed`;
         this.logger.error(
           `Refusing to lock for Chain Swap ${swap.id}: ${reason}`,
         );
-        await this.lockupFailed(
-          swap,
-          reason.length <= 255 ? reason : `${reason.slice(0, 252)}...`,
-        );
+        await this.lockupFailed(swap, reason);
         return;
       }
     }

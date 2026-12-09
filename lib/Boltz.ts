@@ -44,6 +44,7 @@ import { setSeenFile } from './blake2b/PrunedHistory';
 import { setReplayForkHeight } from './blake2b/ReplayGuard';
 import { adoptRescues } from './blake2b/RescueRecords';
 import { setSighashMode } from './blake2b/SighashMode';
+import { watchWalk } from './blake2b/WalkProgress';
 import ArkClient from './chain/ArkClient';
 import ChainClient, { type IChainClient } from './chain/ChainClient';
 import ElementsClient from './chain/ElementsClient';
@@ -431,12 +432,22 @@ class Boltz {
               ? undefined
               : this.currencies.get(otherSymbol)?.chainClient;
           if (client !== undefined && other !== undefined) {
-            this.logger.info(
-              await verifyProviderCoins(client, other, forkHeight, {
-                isBlake2b: currencyConfig.blake2b === true,
-                other,
-              }),
+            // Patch 0068: a progress line every 30 seconds while it walks
+            const progress = watchWalk(
+              (line) => this.logger.info(line),
+              `D26 startup check of the ${currencyConfig.symbol} wallet`,
             );
+            try {
+              this.logger.info(
+                await verifyProviderCoins(client, other, forkHeight, {
+                  isBlake2b: currencyConfig.blake2b === true,
+                  other,
+                  onVisit: progress.onVisit,
+                }),
+              );
+            } finally {
+              progress.stop();
+            }
           }
         }
       }

@@ -12,7 +12,60 @@ type RpcResponse<T> = {
   result: T | null;
 };
 
+/**
+ * SwapSha (patch 0068): methods that only read, so sending one again after
+ * the connection failed cannot change anything on the node. Only these are
+ * retried and get a time limit. A wallet send or a broadcast is never sent
+ * twice: the first may have gone through even though no answer came back.
+ */
+const READ_ONLY_METHODS = new Set([
+  'decoderawtransaction',
+  'estimatesmartfee',
+  'getblock',
+  'getblockchaininfo',
+  'getblockcount',
+  'getblockfilter',
+  'getblockhash',
+  'getblockheader',
+  'getdeploymentinfo',
+  'getindexinfo',
+  'getmempoolentry',
+  'getmempoolinfo',
+  'getnetworkinfo',
+  'getpeerinfo',
+  'getrawmempool',
+  'getrawtransaction',
+  'gettransaction',
+  'gettxout',
+  'getwalletinfo',
+  'listunspent',
+  'testmempoolaccept',
+]);
+
+/**
+ * Failures that say nothing about the request itself: the connection was
+ * cut (btc-rpc-proxy on StartOS drops some long requests, seen as "socket
+ * hang up" in the D26 walk on Dec 8), the read timed out, or the node's
+ * work queue was full.
+ */
+const TRANSIENT =
+  /socket hang up|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|timed out after|Work queue depth exceeded|\((?:502|503|504)\b/i;
+
+export const isTransientRpcError = (error: unknown): boolean => {
+  if (error === null || error === undefined) return false;
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === 'string' && TRANSIENT.test(code)) return true;
+  return TRANSIENT.test(
+    typeof error === 'string' ? error : ((error as Error).message ?? ''),
+  );
+};
+
 class RpcClient {
+  /** Patch 0068: waits before each retry of a read; one retry per entry */
+  public static retryDelaysMs = [1_000, 3_000];
+  /** Patch 0068: a read with no answer for this long is cut and retried */
+  public static readTimeoutMs = 120_000;
+
   private readonly auth: string;
   private readonly options = {};
   private readonly walletOptions = {};
@@ -68,16 +121,27 @@ class RpcClient {
       },
     });
     const ctx = trace.setSpan(context.active(), span);
+    const readOnly = READ_ONLY_METHODS.has(method);
 
     try {
-      return await context.with(
-        ctx,
-        this.sendRequest<T>,
-        this,
-        method,
-        walletRelated,
-        params,
-      );
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await context.with(
+            ctx,
+            this.sendRequest<T>,
+            this,
+            method,
+            walletRelated,
+            params,
+          );
+        } catch (error) {
+          const delay = RpcClient.retryDelaysMs[attempt];
+          if (!readOnly || delay === undefined || !isTransientRpcError(error)) {
+            throw error;
+          }
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        }
+      }
     } catch (error) {
       span.setStatus({
         code: SpanStatusCode.ERROR,
@@ -130,8 +194,16 @@ class RpcClient {
         params: params ?? [],
       });
 
+      const readOnly = READ_ONLY_METHODS.has(method);
       const request = http.request(
-        walletRelated ? this.walletOptions : this.options,
+        readOnly
+          ? {
+              ...(walletRelated ? this.walletOptions : this.options),
+              timeout: RpcClient.readTimeoutMs,
+            }
+          : walletRelated
+            ? this.walletOptions
+            : this.options,
         (response) => {
           let buffer = '';
 
@@ -178,6 +250,16 @@ class RpcClient {
 
       request.on('error', (error) => {
         reject(error);
+      });
+
+      // Patch 0068: only reads have a timeout set (above); a read the node
+      // never answers would otherwise hold its caller forever
+      request.on('timeout', () => {
+        request.destroy(
+          new Error(
+            `${this.symbol} RPC ${method} timed out after ${RpcClient.readTimeoutMs / 1000}s`,
+          ),
+        );
       });
 
       request.setHeader('Content-Length', serializedRequest.length);

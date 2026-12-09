@@ -1,8 +1,10 @@
 import { resetUniqueCache } from '../../../lib/blake2b/ProviderCoins';
 import {
+  MIN_BLOCKS_LEFT_TO_LOCK,
   checkLockupReplay,
   isReplayPair,
   setReplayForkHeight,
+  watchLockWindow,
 } from '../../../lib/blake2b/ReplayGuard';
 import { setSighashMode } from '../../../lib/blake2b/SighashMode';
 import type { IChainClient } from '../../../lib/chain/ChainClient';
@@ -166,6 +168,203 @@ describe('ReplayGuard (D18)', () => {
       await expect(
         checkLockupReplay('lockup', 'hex', missing(), own({})),
       ).resolves.toContain('txindex');
+    });
+
+    describe('patch 0068', () => {
+      test('refuses a lockup when told to stop before it is proven', async () => {
+        setReplayForkHeight(200);
+        const chain = own({
+          cb: { height: 250, coinbase: true },
+          lockup: { height: 280, parents: ['cb'] },
+        });
+        const refusal = await checkLockupReplay(
+          'lockup',
+          'hex',
+          missing(),
+          chain,
+          { stop: () => 'the swap can no longer be locked in time' },
+        );
+        expect(refusal).toContain('lockup');
+        expect(refusal).toContain('the swap can no longer be locked in time');
+        expect(chain.getRawTransactionVerbose).not.toHaveBeenCalled();
+      });
+
+      test('stops partway when the reason comes during the walk', async () => {
+        setReplayForkHeight(200);
+        let reason: string | undefined;
+        const chain = own({
+          cb: { height: 250, coinbase: true },
+          mid: { height: 260, parents: ['cb'] },
+          lockup: { height: 280, parents: ['mid'] },
+        });
+        const refusal = await checkLockupReplay(
+          'lockup',
+          'hex',
+          missing(),
+          chain,
+          {
+            stop: () => reason,
+            onVisit: (txid) => {
+              if (txid === 'mid') reason = 'window closed';
+            },
+          },
+        );
+        expect(refusal).toContain('stopped after 2 transaction(s)');
+        expect(refusal).toContain('window closed');
+      });
+
+      test('tells why a lockup it passes is unique', async () => {
+        setReplayForkHeight(200);
+        const onProof = jest.fn();
+        await expect(
+          checkLockupReplay(
+            'lockup',
+            'hex',
+            missing(),
+            own({
+              cb: { height: 250, coinbase: true },
+              lockup: { height: 280, parents: ['cb'] },
+            }),
+            { onProof },
+          ),
+        ).resolves.toBeUndefined();
+        expect(onProof).toHaveBeenCalledTimes(1);
+        expect(onProof.mock.calls[0][0]).toBe(
+          'the XBT node rejected it (missing-inputs), and post-fork coinbase cb',
+        );
+      });
+
+      test('no proof is reported for a lockup it refuses', async () => {
+        setReplayForkHeight(200);
+        const onProof = jest.fn();
+        await checkLockupReplay(
+          'lockup',
+          'hex',
+          missing(),
+          own({
+            old: { height: 150, coinbase: true },
+            lockup: { height: 280, parents: ['old'] },
+          }),
+          { onProof },
+        );
+        expect(onProof).not.toHaveBeenCalled();
+      });
+
+      test('reports every transaction it visits', async () => {
+        setReplayForkHeight(200);
+        const onVisit = jest.fn();
+        await expect(
+          checkLockupReplay(
+            'lockup',
+            'hex',
+            missing(),
+            own({
+              cb: { height: 250, coinbase: true },
+              lockup: { height: 280, parents: ['cb'] },
+            }),
+            { onVisit },
+          ),
+        ).resolves.toBeUndefined();
+        expect(onVisit.mock.calls).toEqual([
+          ['lockup', 1],
+          ['cb', 2],
+        ]);
+      });
+
+      test('an input already known unique decides before the inputs ahead of it are walked', async () => {
+        setReplayForkHeight(200);
+        // A first lockup proves the coinbase unique, and the verdict is kept
+        await expect(
+          checkLockupReplay(
+            'first',
+            'hex',
+            missing(),
+            own({
+              cb: { height: 250, coinbase: true },
+              first: { height: 270, parents: ['cb'] },
+            }),
+          ),
+        ).resolves.toBeUndefined();
+
+        // The second lockup's first input has a long shared history
+        const chain = own({
+          old: { height: 150, coinbase: true },
+          deep: { height: 260, parents: ['old'] },
+          cb: { height: 250, coinbase: true },
+          second: { height: 290, parents: ['deep', 'cb'] },
+        });
+        await expect(
+          checkLockupReplay('second', 'hex', missing(), chain),
+        ).resolves.toBeUndefined();
+        const fetched = (
+          chain.getRawTransactionVerbose as jest.Mock
+        ).mock.calls.map(([txid]) => txid);
+        expect(fetched).toEqual(['second']);
+      });
+    });
+  });
+
+  describe('watchLockWindow (patch 0068)', () => {
+    const sending = (heights: number[]) => {
+      let call = 0;
+      return {
+        symbol: 'BTC',
+        getBlockchainInfo: jest.fn(async () => {
+          const blocks = heights[Math.min(call, heights.length - 1)];
+          call++;
+          if (blocks < 0) throw new Error('socket hang up');
+          return { blocks };
+        }),
+      } as unknown as IChainClient;
+    };
+
+    test('open while enough blocks are left, closed once fewer are', async () => {
+      const timeout = 1_000;
+      const window = watchLockWindow(
+        sending([
+          timeout - MIN_BLOCKS_LEFT_TO_LOCK - 5,
+          timeout - MIN_BLOCKS_LEFT_TO_LOCK,
+          timeout - MIN_BLOCKS_LEFT_TO_LOCK + 1,
+        ]),
+        timeout,
+      );
+      try {
+        await window.poll();
+        expect(window.stop()).toBeUndefined();
+        await window.poll();
+        expect(window.stop()).toBeUndefined();
+        await window.poll();
+        expect(window.stop()).toBe(
+          `the swap can no longer be locked in time: ${MIN_BLOCKS_LEFT_TO_LOCK - 1} BTC block(s) left before its timeout at ${timeout}, at least ${MIN_BLOCKS_LEFT_TO_LOCK} needed`,
+        );
+      } finally {
+        window.close();
+      }
+    });
+
+    test('a failed read leaves the window as it was', async () => {
+      const window = watchLockWindow(sending([900, -1]), 1_000);
+      try {
+        await window.poll();
+        await window.poll();
+        expect(window.stop()).toBeUndefined();
+      } finally {
+        window.close();
+      }
+    });
+
+    test('reads the height on its own every interval', async () => {
+      jest.useFakeTimers();
+      try {
+        const chain = sending([900]);
+        const window = watchLockWindow(chain, 1_000, 1_000);
+        jest.advanceTimersByTime(3_000);
+        window.close();
+        jest.advanceTimersByTime(3_000);
+        expect(chain.getBlockchainInfo).toHaveBeenCalledTimes(3);
+      } finally {
+        jest.useRealTimers();
+      }
     });
   });
 });

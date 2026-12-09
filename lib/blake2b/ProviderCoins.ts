@@ -6,6 +6,8 @@ import { ChainIdentityError } from './ChainIdentity';
 import {
   type FetchHints,
   UnprovableError,
+  type WalkStop,
+  WalkStopped,
   fetchTransaction,
   isNotHere,
 } from './PrunedHistory';
@@ -63,6 +65,14 @@ type Options = {
    * Defaults to the value set with setConflictDepth.
    */
   minConflictDepth?: number;
+  /**
+   * Patch 0068: asked at every transaction and between block filter
+   * batches; a reason stops the walk with a WalkStopped, which the caller
+   * treats as "cannot prove"
+   */
+  stop?: WalkStop;
+  /** Patch 0068: told of every transaction the walk visits (progress log) */
+  onVisit?: (txid: string, count: number) => void;
 };
 
 /** Testnet default; Boltz raises it on mainnet at startup. */
@@ -300,6 +310,13 @@ export const classifyCoin = async (
       `${client.symbol} wallet: coin ancestry is longer than ${options.maxVisits ?? 5_000} transactions; cannot prove it exists on this chain only`,
     );
   }
+  const stopReason = options.stop?.();
+  if (stopReason !== undefined) {
+    throw new WalkStopped(
+      `${client.symbol}: the ancestry check stopped after ${visits.count - 1} transaction(s), so the coin is not proven to exist on this chain only: ${stopReason}`,
+    );
+  }
+  options.onVisit?.(txid, visits.count);
 
   let tx: RawTransaction;
   try {
@@ -308,8 +325,10 @@ export const classifyCoin = async (
       oracle: options.other,
       // SHA-256-only history starts at the fork; older is shared history
       floor: forkHeight,
+      stop: options.stop,
     });
   } catch (error) {
+    if (error instanceof WalkStopped) throw error;
     const message = `${client.symbol} wallet: cannot fetch ancestor ${txid} to check it against the fork (is txindex=1 set?): ${(error as Error).message ?? error}`;
     // Not found anywhere (D38) is unprovable; anything else is a broken node
     throw error instanceof UnprovableError
@@ -351,7 +370,17 @@ export const classifyCoin = async (
       tx.confirmations !== undefined && tx.confirmations > 0
         ? tip - tx.confirmations + 1
         : undefined;
-    for (const [index, input] of tx.vin.entries()) {
+    // Patch 0068: an input already known unique (earlier in this walk, or a
+    // verdict kept from an earlier check) decides at once, before a deep
+    // walk of the inputs ahead of it
+    const knownUnique = tx.vin
+      .map((input) => memo.get(input.txid))
+      .find((parent) => parent?.verdict === 'unique');
+    if (knownUnique !== undefined) {
+      result = knownUnique;
+    }
+    const toWalk = knownUnique === undefined ? tx.vin : [];
+    for (const [index, input] of toWalk.entries()) {
       let parent: Verdict;
       try {
         parent = await classifyCoin(
