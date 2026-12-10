@@ -90,6 +90,16 @@ jest.mock('../../../lib/swap/RefundWatcher', () =>
   })),
 );
 
+// D60: the claim watcher has its own tests (ClaimWatcher.spec.ts)
+jest.mock('../../../lib/swap/ClaimWatcher', () => {
+  const ClaimWatcher = jest.fn().mockImplementation(() => ({
+    init: jest.fn(),
+    check: jest.fn().mockResolvedValue(undefined),
+  }));
+  (ClaimWatcher as any).record = jest.fn().mockResolvedValue(undefined);
+  return ClaimWatcher;
+});
+
 jest.mock('../../../lib/swap/LightningNursery', () => {
   const MockLightningNursery = jest.fn().mockImplementation(() => ({
     bindCurrencies: jest.fn(),
