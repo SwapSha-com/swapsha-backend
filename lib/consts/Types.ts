@@ -220,6 +220,12 @@ export type WalletTransaction = {
   fee: number;
   comment: string;
   hex: string;
+  // 0 while unconfirmed; negative when a conflicting transaction is in a block
+  confirmations?: number;
+  blockheight?: number;
+  blockhash?: string;
+  walletconflicts?: string[];
+  replaced_by_txid?: string;
 };
 
 export type MempoolAcceptResult = {

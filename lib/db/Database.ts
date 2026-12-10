@@ -27,6 +27,7 @@ import ReverseRoutingHint from './models/ReverseRoutingHint';
 import ReverseSwap from './models/ReverseSwap';
 import ScriptPubKey from './models/ScriptPubKey';
 import SendApprovalHold from './models/SendApprovalHold';
+import ServerClaim from './models/ServerClaim';
 import Swap from './models/Swap';
 import SwapMetadata from './models/SwapMetadata';
 import TransactionLabel from './models/TransactionLabel';
@@ -128,6 +129,7 @@ class Database {
       PendingLockupTransaction.sync(),
       RefundTransaction.sync(),
       ClaimTransaction.sync(),
+      ServerClaim.sync(),
       ScriptPubKey.sync(),
       SendApprovalHold.sync(),
     ]);
@@ -173,6 +175,7 @@ class Database {
     Rebroadcast.load(Database.sequelize);
     RefundTransaction.load(Database.sequelize);
     ClaimTransaction.load(Database.sequelize);
+    ServerClaim.load(Database.sequelize);
     ScriptPubKey.load(Database.sequelize);
     Commitment.load(Database.sequelize);
     JwtToken.load(Database.sequelize);

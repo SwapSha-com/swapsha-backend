@@ -23,6 +23,7 @@ import type {
   WalletTransaction,
 } from '../consts/Types';
 import type Sidecar from '../sidecar/Sidecar';
+import BlockFeeRates from './BlockFeeRates';
 import Rebroadcaster from './Rebroadcaster';
 import RpcClient from './RpcClient';
 
@@ -90,6 +91,8 @@ class ChainClient extends BaseClient implements IChainClient {
   protected client: RpcClient;
 
   private readonly rebroadcaster: Rebroadcaster;
+  private readonly blockFeeRates: BlockFeeRates;
+  private raisedFeeLoggedAt?: string;
 
   constructor(
     logger: Logger,
@@ -103,6 +106,11 @@ class ChainClient extends BaseClient implements IChainClient {
     this.client = new RpcClient(logger, symbol, this.config);
     this.isRegtest = network.toLowerCase().includes('regtest');
     this.rebroadcaster = new Rebroadcaster(this.logger, sidecar, this);
+    this.blockFeeRates = new BlockFeeRates(
+      this.logger,
+      symbol,
+      (method, params) => this.client.request(method, params as any[]),
+    );
   }
 
   public serviceName = (): string => {
@@ -233,8 +241,31 @@ class ChainClient extends BaseClient implements IChainClient {
     return this.client.request<string[]>('getrawmempool');
   };
 
+  /**
+   * D60: the sidecar's estimate (the node's estimatesmartfee for 2 blocks,
+   * or the floor when the node has none), raised to what the last blocks
+   * took when the blocks show more. Every fee SwapSha picks on this chain
+   * comes from here: its claims, lockups and refunds, the quotes, and the
+   * fee the swap page reads from /v2/chain/fees.
+   */
   public estimateFee = async (): Promise<number> => {
-    return await this.sidecar.estimateFee(this.symbol);
+    const estimate = await this.sidecar.estimateFee(this.symbol);
+    if (this.currencyType !== CurrencyType.BitcoinLike) {
+      return estimate;
+    }
+
+    const blocks = await this.blockFeeRates.get();
+    if (blocks === undefined || blocks.rate <= estimate) {
+      return estimate;
+    }
+
+    if (this.raisedFeeLoggedAt !== blocks.tip) {
+      this.raisedFeeLoggedAt = blocks.tip;
+      this.logger.info(
+        `D60: ${this.symbol} fee estimate ${estimate} sat/vB is below what the last blocks took up to ${blocks.height} (${blocks.blocks.join(', ')} sat/vB); using ${blocks.rate} sat/vB`,
+      );
+    }
+    return Math.ceil(blocks.rate * 10) / 10;
   };
 
   public sendToAddress = (

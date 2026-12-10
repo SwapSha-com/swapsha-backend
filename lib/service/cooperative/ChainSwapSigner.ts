@@ -1,3 +1,4 @@
+import type { Transaction as ScureTransaction } from '@scure/btc-signer';
 import { SwapTreeSerializer } from 'boltz-core';
 import { Op } from 'sequelize';
 import InstrumentedLock from '../../InstrumentedLock';
@@ -14,6 +15,7 @@ import type { ChainSwapInfo } from '../../db/repositories/ChainSwapRepository';
 import ChainSwapRepository from '../../db/repositories/ChainSwapRepository';
 import WrappedSwapRepository from '../../db/repositories/WrappedSwapRepository';
 import { Signer } from '../../proto/boltzrpc';
+import ClaimWatcher from '../../swap/ClaimWatcher';
 import type SwapOutputType from '../../swap/SwapOutputType';
 import type { Currency } from '../../wallet/WalletManager';
 import type WalletManager from '../../wallet/WalletManager';
@@ -366,13 +368,22 @@ class ChainSwapSigner extends CoopSignerBase<{ claim: ChainSwapInfo }> {
     claimDetails: CooperativeDetails,
     theirSignature: PartialSignature,
   ) => {
-    const { fee } = await this.broadcastCooperativeTransaction(
+    const currency = this.currencies.get(swap.receivingData.symbol)!;
+    const { fee, transaction } = await this.broadcastCooperativeTransaction(
       swap,
-      this.currencies.get(swap.receivingData.symbol)!,
+      currency,
       claimDetails.musig,
       claimDetails.transaction,
       theirSignature.pubNonce,
       theirSignature.signature,
+    );
+    // D60: watched until it confirms, its fee raised if it falls behind
+    await ClaimWatcher.record(
+      this.logger,
+      currency.chainClient!,
+      swap,
+      transaction as ScureTransaction,
+      fee,
     );
 
     await this.removeFromClaimable(swap.id);

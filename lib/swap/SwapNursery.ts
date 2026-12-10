@@ -102,6 +102,7 @@ import {
 import type Contracts from '../wallet/ethereum/contracts/Contracts';
 import type ERC20WalletProvider from '../wallet/providers/ERC20WalletProvider';
 import ArkNursery from './ArkNursery';
+import ClaimWatcher from './ClaimWatcher';
 import Errors from './Errors';
 import EthereumNursery from './EthereumNursery';
 import InvoiceNursery from './InvoiceNursery';
@@ -143,6 +144,8 @@ class SwapNursery extends TypedEventEmitter<SwapNurseryEvents> {
   private readonly lightningNursery: LightningNursery;
   private readonly pendingPaymentTracker: PendingPaymentTracker;
   private readonly refundWatcher: RefundWatcher;
+  // D60
+  private readonly claimWatcher: ClaimWatcher;
 
   // Maps
   public currencies = new Map<string, Currency>();
@@ -256,6 +259,12 @@ class SwapNursery extends TypedEventEmitter<SwapNurseryEvents> {
     });
 
     this.refundWatcher = new RefundWatcher(this.logger, this.sidecar);
+    this.claimWatcher = new ClaimWatcher(
+      this.logger,
+      this.sidecar,
+      this.walletManager,
+      this.swapOutputType,
+    );
   }
 
   public init = async (currencies: Currency[]): Promise<void> => {
@@ -272,6 +281,7 @@ class SwapNursery extends TypedEventEmitter<SwapNurseryEvents> {
     );
 
     this.refundWatcher.init(this.currencies);
+    this.claimWatcher.init(this.currencies);
 
     // Swap events
     this.utxoNursery.on('swap.expired', async (swap) => {
@@ -2434,6 +2444,14 @@ class SwapNursery extends TypedEventEmitter<SwapNurseryEvents> {
 
       this.logger.info(
         `Claimed ${wallet.symbol} of ${swapTypeToPrettyString(swap.type)} Swap ${swap.id} in: ${TxView.of(claimTransaction).id}`,
+      );
+      // D60: watched until it confirms
+      await ClaimWatcher.record(
+        this.logger,
+        chainClient,
+        swap,
+        claimTransaction as Transaction,
+        claimTransactionFee,
       );
 
       this.emit('claim', {
