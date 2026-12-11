@@ -36,17 +36,15 @@ import {
   splitPairId,
 } from '../Utils';
 import { staleChainReason } from '../blake2b/ChainPace';
-import { quarantineSharedCoins } from '../blake2b/ProviderCoins';
-import { D18_LIMITS, WalkBudget } from '../blake2b/PrunedHistory';
 import {
-  MIN_BLOCKS_LEFT_TO_LOCK,
-  checkLockupReplay,
-  getReplayForkHeight,
-  isReplayPair,
-  watchLockWindow,
-} from '../blake2b/ReplayGuard';
-import { isBlake2bCurrency } from '../blake2b/SighashMode';
-import { watchWalk } from '../blake2b/WalkProgress';
+  LockupChecks,
+  WalkTurns,
+  checkLockupOutsideLock,
+  guardProviderCoins,
+  lockDeadline,
+  storedReason,
+} from '../blake2b/LockupChecks';
+import { MIN_BLOCKS_LEFT_TO_LOCK, isReplayPair } from '../blake2b/ReplayGuard';
 import type ArkClient from '../chain/ArkClient';
 import type { IChainClient } from '../chain/ChainClient';
 import { LegacyReverseSwapOutputType, etherDecimals } from '../consts/Consts';
@@ -789,6 +787,7 @@ class SwapNursery extends TypedEventEmitter<SwapNurseryEvents> {
             lockupTransactionVout,
           ),
         emitTransaction: { transaction, confirmed },
+        outsideLock: (fetchedSwap) => this.lockupChecksOutsideLock(fetchedSwap),
         proceed: (fetchedSwap, approval) =>
           this.handleChainSwapLockup(fetchedSwap, approval),
       });
@@ -1308,6 +1307,79 @@ class SwapNursery extends TypedEventEmitter<SwapNurseryEvents> {
     });
   };
 
+  // D59: history walks of different swaps take turns
+  private readonly walkTurns = new WalkTurns();
+  // D59: the finished check of each swap's lockup, until its lockup uses it
+  private readonly lockupChecks = new LockupChecks();
+
+  /**
+   * What the D18 and D26 checks of a chain swap need, or undefined when the
+   * swap needs none (not a pair across the two chains, or no lockup yet).
+   */
+  private lockupCheckSubject = (swap: ChainSwapInfo) => {
+    const receivingSymbol = swap.receivingData?.symbol;
+    const lockupId = swap.receivingData?.transactionId;
+    if (
+      receivingSymbol === undefined ||
+      !isReplayPair(receivingSymbol, swap.sendingData.symbol) ||
+      lockupId === undefined ||
+      lockupId === null
+    ) {
+      return undefined;
+    }
+    const receiving = this.currencies.get(receivingSymbol)?.chainClient;
+    const sending = this.currencies.get(swap.sendingData.symbol)?.chainClient;
+    if (receiving === undefined || sending === undefined) {
+      return undefined;
+    }
+    return { receiving, sending, lockupId };
+  };
+
+  private runLockupChecks = (
+    swap: ChainSwapInfo,
+    subject: NonNullable<ReturnType<SwapNursery['lockupCheckSubject']>>,
+  ) =>
+    checkLockupOutsideLock({
+      logger: this.logger,
+      swapId: swap.id,
+      lockupId: subject.lockupId,
+      lockupVout: swap.receivingData.transactionVout,
+      receiving: subject.receiving,
+      sending: subject.sending,
+      timeoutBlockHeight: swap.sendingData.timeoutBlockHeight,
+      turns: this.walkTurns,
+      // Its own key: the chain swap lock is never held for a D26 walk
+      oneGuardAtATime: (symbol, pass) =>
+        this.lock.acquire(`providerGuard:${symbol}`, 'providerGuard', pass),
+    });
+
+  /**
+   * D59: the checks of a chain swap's lockup, to run before the chain swap
+   * lock is taken; undefined when the swap needs none. A second trigger for
+   * the same lockup waits for the check already running. Never throws: a
+   * check that could not run is run again inside the lock.
+   */
+  private lockupChecksOutsideLock = (
+    swap: ChainSwapInfo,
+  ): (() => Promise<void>) | undefined => {
+    const subject = this.lockupCheckSubject(swap);
+    if (subject === undefined) {
+      return undefined;
+    }
+
+    return () =>
+      this.lockupChecks.run(swap.id, subject.lockupId, async () => {
+        try {
+          return await this.runLockupChecks(swap, subject);
+        } catch (error) {
+          this.logger.error(
+            `D59: the checks of ${subject.receiving.symbol} lockup ${subject.lockupId} of Chain Swap ${swap.id} could not run outside the chain swap lock: ${formatError(error)}`,
+          );
+          throw error;
+        }
+      });
+  };
+
   private handleChainSwapLockup = async (
     swap: ChainSwapInfo,
     approval: SendApprovalAction,
@@ -1315,133 +1387,49 @@ class SwapNursery extends TypedEventEmitter<SwapNurseryEvents> {
     const sendingCurrency = this.currencies.get(swap.sendingData.symbol)!;
     const wallet = this.walletManager.wallets.get(swap.sendingData.symbol)!;
 
-    // SwapSha D18: never lock against a user lockup that can be replayed
-    const receivingSymbol = swap.receivingData?.symbol;
-    const receivingClient =
-      receivingSymbol !== undefined
-        ? this.currencies.get(receivingSymbol)?.chainClient
-        : undefined;
-    const lockupId = swap.receivingData?.transactionId;
-    if (
-      receivingSymbol !== undefined &&
-      isReplayPair(receivingSymbol, swap.sendingData.symbol) &&
-      receivingClient !== undefined &&
-      sendingCurrency.chainClient !== undefined &&
-      lockupId !== undefined &&
-      lockupId !== null
-    ) {
-      const lockupHex = await receivingClient.getRawTransaction(lockupId, {
-        vout: swap.receivingData.transactionVout,
-      });
-      // Patch 0068: the checks may run as long as the swap can still be
-      // locked with MIN_BLOCKS_LEFT_TO_LOCK blocks to spare, and no longer
-      const lockWindow = watchLockWindow(
-        sendingCurrency.chainClient,
-        swap.sendingData.timeoutBlockHeight,
+    // SwapSha D18: never lock against a user lockup that can be replayed.
+    // D59: the check has run outside this lock (lockupChecksOutsideLock);
+    // here its result is taken and only short reads follow.
+    const subject = this.lockupCheckSubject(swap);
+    if (subject !== undefined) {
+      let check = this.lockupChecks.take(swap.id, subject.lockupId);
+      if (check === undefined) {
+        // Every path to this method runs the check first. Should one not
+        // have, run it now: slower for the other swaps, but never unchecked.
+        this.logger.warn(
+          `D59: no finished check of ${subject.receiving.symbol} lockup ${subject.lockupId} of Chain Swap ${swap.id}; running it now, inside the chain swap lock`,
+        );
+        check = await this.runLockupChecks(swap, subject);
+      }
+      if (check.refusal !== undefined) {
+        await this.lockupFailed(swap, check.refusal);
+        return;
+      }
+
+      // SwapSha D26 at lockup time, right before the wallet picks coins.
+      // The pass outside the lock did the walking; this one only meets
+      // coins that arrived since, and is cut after a few seconds.
+      const guard = await guardProviderCoins(
+        this.logger,
+        swap.id,
+        subject.sending,
+        subject.receiving,
+        { stop: lockDeadline() },
       );
-      try {
-        await lockWindow.poll();
-
-        // Patch 0068: the check can take an hour on a pruned node, and it
-        // holds the chain swap lock, so it says when it starts, how it is
-        // getting on, how it ended and, when it passes, why
-        this.logger.info(
-          `D18: checking that ${receivingSymbol} lockup ${lockupId} of Chain Swap ${swap.id} exists on its own chain only, for as long as at least ${MIN_BLOCKS_LEFT_TO_LOCK} ${swap.sendingData.symbol} blocks would be left before its timeout at ${swap.sendingData.timeoutBlockHeight}`,
+      if (guard !== undefined) {
+        this.logger.error(
+          `Refusing to lock for Chain Swap ${swap.id}: ${guard}`,
         );
-        const progress = watchWalk(
-          (line) => this.logger.info(line),
-          `D18 check of Chain Swap ${swap.id}`,
-        );
-        // D63: the check stops at these limits so it cannot take the server down
-        const budget = new WalkBudget(D18_LIMITS);
-        let replay: string | undefined;
-        let proof: string | undefined;
-        let outcome = 'stopped by an error';
-        try {
-          replay = await checkLockupReplay(
-            lockupId,
-            lockupHex,
-            sendingCurrency.chainClient,
-            receivingClient,
-            {
-              stop: lockWindow.stop,
-              onVisit: progress.onVisit,
-              onProof: (found) => {
-                proof = found;
-              },
-              budget,
-            },
-          );
-          outcome = replay === undefined ? 'passed' : 'refused the lockup';
-        } finally {
-          const { visits, elapsedMs } = progress.stop();
-          this.logger.info(
-            `D18 check of Chain Swap ${swap.id} ${outcome} after ${visits} transaction(s) in ${Math.round(elapsedMs / 1000)}s (D63: used ${budget.describe()})${proof === undefined ? '' : `: ${proof}`}`,
-          );
-        }
-        if (replay !== undefined) {
-          this.logger.error(
-            `Refusing to lock for Chain Swap ${swap.id}: ${replay}`,
-          );
-          // failureReason is VARCHAR(255); the full reason is in the log above
-          const stored = `REPLAY_FLAGGED: ${replay}`;
-          await this.lockupFailed(
-            swap,
-            stored.length <= 255 ? stored : `${stored.slice(0, 252)}...`,
-          );
-          return;
-        }
-
-        // SwapSha D26 at lockup time: the startup guard cannot see deposits
-        // made while running. Quarantine any provider coin that could also
-        // exist on the other chain before the wallet picks coins.
-        const fork = getReplayForkHeight();
-        try {
-          if (fork === undefined) {
-            throw new Error('fork height unknown');
-          }
-          const { checked, quarantined } = await quarantineSharedCoins(
-            sendingCurrency.chainClient,
-            receivingClient,
-            fork,
-            {
-              isBlake2b: isBlake2bCurrency(swap.sendingData.symbol),
-              other: receivingClient,
-              // Patch 0068: this walk holds the chain swap lock too
-              stop: lockWindow.stop,
-            },
-          );
-          for (const coin of quarantined) {
-            this.logger.error(
-              `Quarantined ${swap.sendingData.symbol} provider coin ${coin.outpoint} (${coin.amount}) before lockup of Chain Swap ${swap.id}: ${coin.reason}. It is locked in the wallet; move it out.`,
-            );
-          }
-          if (checked > 0) {
-            this.logger.debug(
-              `${swap.sendingData.symbol} provider coins re-checked before lockup of Chain Swap ${swap.id}: ${checked} new transaction(s) walked`,
-            );
-          }
-        } catch (error) {
-          const reason = `PROVIDER_GUARD: cannot prove ${swap.sendingData.symbol} provider coins are unique: ${formatError(error)}`;
-          this.logger.error(
-            `Refusing to lock for Chain Swap ${swap.id}: ${reason}`,
-          );
-          await this.lockupFailed(
-            swap,
-            reason.length <= 255 ? reason : `${reason.slice(0, 252)}...`,
-          );
-          return;
-        }
-      } finally {
-        lockWindow.close();
+        await this.lockupFailed(swap, storedReason(guard));
+        return;
       }
 
       // Patch 0068: the window is read every 30 seconds during the checks;
-      // read it once more now. Locking this close to the swap's timeout
-      // would leave the user little or no time to claim before SwapSha may
-      // refund itself, so refuse instead; the user then refunds their
-      // lockup with SwapSha's help right away.
-      const { blocks } = await sendingCurrency.chainClient.getBlockchainInfo();
+      // read it once more now, inside the lock. Locking this close to the
+      // swap's timeout would leave the user little or no time to claim
+      // before SwapSha may refund itself, so refuse instead; the user then
+      // refunds their lockup with SwapSha's help right away.
+      const { blocks } = await subject.sending.getBlockchainInfo();
       const blocksLeft = swap.sendingData.timeoutBlockHeight - blocks;
       if (blocksLeft < MIN_BLOCKS_LEFT_TO_LOCK) {
         const reason = `TIMEOUT_NEAR: ${blocksLeft} ${swap.sendingData.symbol} block(s) left before the swap's timeout at ${swap.sendingData.timeoutBlockHeight} when the checks ended; at least ${MIN_BLOCKS_LEFT_TO_LOCK} needed`;
@@ -1611,6 +1599,8 @@ class SwapNursery extends TypedEventEmitter<SwapNurseryEvents> {
               logIndex,
             ),
           emitTransaction: { confirmed: true, transaction: transactionHash },
+          outsideLock: (fetchedSwap) =>
+            this.lockupChecksOutsideLock(fetchedSwap),
           proceed: (fetchedSwap, approval) =>
             this.handleChainSwapLockup(fetchedSwap, approval),
         });
@@ -1921,6 +1911,7 @@ class SwapNursery extends TypedEventEmitter<SwapNurseryEvents> {
     lockReason,
     loadEligible,
     emitTransaction,
+    outsideLock,
     proceed,
   }: {
     id: string;
@@ -1932,6 +1923,10 @@ class SwapNursery extends TypedEventEmitter<SwapNurseryEvents> {
       transaction: Transaction | LiquidTransaction | string;
       confirmed: boolean;
     };
+    // SwapSha D59: work that may take long (the D18 and D26 checks), to run
+    // before the lock is taken; gives undefined when the swap needs none.
+    // It must not throw.
+    outsideLock?: (swap: T) => (() => Promise<void>) | undefined;
     proceed: (swap: T, approval: SendApprovalAction) => Promise<void>;
   }) => {
     const eligible = await loadEligible();
@@ -1946,6 +1941,30 @@ class SwapNursery extends TypedEventEmitter<SwapNurseryEvents> {
     );
 
     try {
+      // SwapSha D59: the lock is taken twice. First briefly, to tell the
+      // user their transaction was seen; then, after the checks have run
+      // without it, for the fresh read and the lockup itself.
+      let emitted = false;
+      const checks = outsideLock?.(eligible);
+      if (checks !== undefined) {
+        let stillEligible = true;
+        if (emitTransaction !== undefined) {
+          await this.lock.acquire(lock, `${lockReason}.seen`, async () => {
+            const seen = await loadEligible();
+            if (seen === undefined) {
+              stillEligible = false;
+              return;
+            }
+            this.emit('transaction', { ...emitTransaction, swap: seen });
+            emitted = true;
+          });
+        }
+        // A swap that stopped being eligible is dropped below, unchecked
+        if (stillEligible) {
+          await checks();
+        }
+      }
+
       await this.lock.acquire(lock, lockReason, async () => {
         const fresh = await loadEligible();
         if (fresh === undefined) {
@@ -1953,7 +1972,7 @@ class SwapNursery extends TypedEventEmitter<SwapNurseryEvents> {
           return;
         }
 
-        if (emitTransaction !== undefined) {
+        if (emitTransaction !== undefined && !emitted) {
           this.emit('transaction', { ...emitTransaction, swap: fresh });
         }
 
@@ -1994,6 +2013,7 @@ class SwapNursery extends TypedEventEmitter<SwapNurseryEvents> {
           });
           return swap === null ? undefined : this.getChainSwapForLockup(swap);
         },
+        outsideLock: (swap) => this.lockupChecksOutsideLock(swap),
         proceed: (swap, approval) => this.handleChainSwapLockup(swap, approval),
       });
       return;

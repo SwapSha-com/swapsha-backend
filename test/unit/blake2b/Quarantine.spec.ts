@@ -20,6 +20,8 @@ const wallet = (
     failLookup?: boolean;
     noPersistentLock?: boolean;
     failLock?: boolean;
+    // txids another check locked a moment ago
+    alreadyLocked?: string[];
   } = {},
 ) => {
   const locks: unknown[][] = [];
@@ -63,6 +65,10 @@ const wallet = (
         if (opts.failLock) throw new Error('Wallet is locked');
         if (opts.noPersistentLock && params.length === 3) {
           throw new Error('too many arguments');
+        }
+        const outpoints = params[1] as { txid: string }[];
+        if (outpoints.some((o) => opts.alreadyLocked?.includes(o.txid))) {
+          throw new Error('Invalid parameter, output already locked');
         }
         locks.push(params);
         return true;
@@ -182,5 +188,44 @@ describe('quarantineSharedCoins (D26 at lockup time)', () => {
     ).rejects.toThrow(
       /lockunspent failed: Wallet is locked; without the persistent flag: Wallet is locked/,
     );
+  });
+
+  // D59: checks of different swaps can run side by side
+  describe('a coin another check locked a moment ago', () => {
+    test('is where it should be: the others are still locked, one by one', async () => {
+      const { client, locks } = wallet(
+        { ...TXS, deposit2: TXS.deposit },
+        ['deposit', 'deposit2'],
+        { alreadyLocked: ['deposit'] },
+      );
+      const { quarantined } = await quarantineSharedCoins(
+        client,
+        other(),
+        FORK,
+        { isBlake2b: false },
+      );
+      expect(quarantined.map((q) => q.outpoint)).toEqual([
+        'deposit:0',
+        'deposit2:0',
+      ]);
+      expect(locks).toEqual([[false, [{ txid: 'deposit2', vout: 0 }], true]]);
+    });
+
+    test('alone, it is not an error', async () => {
+      const { client, locks } = wallet(TXS, ['deposit'], {
+        alreadyLocked: ['deposit'],
+      });
+      await expect(
+        quarantineSharedCoins(client, other(), FORK, { isBlake2b: false }),
+      ).resolves.toMatchObject({ quarantined: [{ outpoint: 'deposit:0' }] });
+      expect(locks).toEqual([]);
+    });
+
+    test('any other lock failure still fails closed', async () => {
+      const { client } = wallet(TXS, ['deposit'], { failLock: true });
+      await expect(
+        quarantineSharedCoins(client, other(), FORK, { isBlake2b: false }),
+      ).rejects.toThrow(/lockunspent failed/);
+    });
   });
 });

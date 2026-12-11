@@ -81,6 +81,12 @@ type Options = {
    * into any of them (nearer history first).
    */
   budget?: WalkBudget;
+  /**
+   * D59: awaited each time the walk is about to read a transaction's
+   * parents, which is where a check stops being quick. The caller uses it
+   * to make history walks take turns; a rejection ends the walk.
+   */
+  beforeWalk?: () => Promise<void>;
 };
 
 /** Testnet default; Boltz raises it on mainnet at startup. */
@@ -453,6 +459,12 @@ export const classifyCoin = async (
         .find((parent) => parent?.verdict === 'unique');
     let knownUnique = knownUniqueInput();
 
+    // D59: from here on the check reads history; the caller may make it
+    // wait for its turn
+    if (knownUnique === undefined) {
+      await options.beforeWalk?.();
+    }
+
     // D63: nearer history first. Look at every parent for a proof of its
     // own before walking deeper into any one of them: one input from a
     // post-fork coinbase or an opted-in spend then decides without a walk
@@ -654,6 +666,32 @@ const lockCoins = async (
     const [txid, vout] = q.outpoint.split(':');
     return { txid, vout: Number(vout) };
   });
+  try {
+    await lockOutpoints(client, walletRpc, outpoints, persistent);
+  } catch (error) {
+    // D59: checks of different swaps no longer run one after the other, so
+    // another check may have locked one of these coins a moment ago. The
+    // node then refuses the whole call. Lock them one by one; a coin that
+    // is already locked is where it should be.
+    if (!ALREADY_LOCKED.test(errorText(error))) throw error;
+    for (const outpoint of outpoints) {
+      try {
+        await lockOutpoints(client, walletRpc, [outpoint], persistent);
+      } catch (single) {
+        if (!ALREADY_LOCKED.test(errorText(single))) throw single;
+      }
+    }
+  }
+};
+
+const ALREADY_LOCKED = /already locked/i;
+
+const lockOutpoints = async (
+  client: IChainClient,
+  walletRpc: NonNullable<Partial<ChainClient>['walletRpc']>,
+  outpoints: { txid: string; vout: number }[],
+  persistent: boolean,
+) => {
   if (!persistent) {
     await walletRpc.call(client, 'lockunspent', [false, outpoints]);
     return;
@@ -661,6 +699,7 @@ const lockCoins = async (
   try {
     await walletRpc.call(client, 'lockunspent', [false, outpoints, true]);
   } catch (persistentError) {
+    if (ALREADY_LOCKED.test(errorText(persistentError))) throw persistentError;
     // Older nodes have no persistent flag; an in-memory lock still covers
     // this lockup, and the next check locks the coin again
     try {

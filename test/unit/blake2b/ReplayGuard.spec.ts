@@ -1,5 +1,9 @@
 import { resetUniqueCache } from '../../../lib/blake2b/ProviderCoins';
-import { D18_LIMITS, WalkBudget } from '../../../lib/blake2b/PrunedHistory';
+import {
+  D18_LIMITS,
+  WalkBudget,
+  WalkStopped,
+} from '../../../lib/blake2b/PrunedHistory';
 import {
   MIN_BLOCKS_LEFT_TO_LOCK,
   checkLockupReplay,
@@ -303,6 +307,115 @@ describe('ReplayGuard (D18)', () => {
         expect(fetched).toEqual(['second']);
       });
     });
+    describe('D59: asked before the history is read', () => {
+      const fetchedIds = (chain: IChainClient) =>
+        (chain.getRawTransactionVerbose as jest.Mock).mock.calls.map(
+          ([txid]) => txid,
+        );
+
+      test('a lockup proven by itself never asks', async () => {
+        setReplayForkHeight(200);
+        const beforeWalk = jest.fn(async () => undefined);
+        await expect(
+          checkLockupReplay(
+            'lockup',
+            'hex',
+            missing(),
+            own({ lockup: { height: 280, coinbase: true } }),
+            { beforeWalk },
+          ),
+        ).resolves.toBeUndefined();
+        expect(beforeWalk).not.toHaveBeenCalled();
+      });
+
+      test('a lockup the other chain accepts never asks', async () => {
+        setReplayForkHeight(200);
+        const beforeWalk = jest.fn(async () => undefined);
+        await expect(
+          checkLockupReplay(
+            'lockup',
+            'hex',
+            other({ allowed: true }),
+            own({
+              old: { height: 150, coinbase: true },
+              lockup: { height: 280, parents: ['old'] },
+            }),
+            { beforeWalk },
+          ),
+        ).resolves.toContain('valid on the XBT chain too');
+        expect(beforeWalk).not.toHaveBeenCalled();
+      });
+
+      test('asks before the first parent is read', async () => {
+        setReplayForkHeight(200);
+        const chain = own({
+          cb: { height: 250, coinbase: true },
+          lockup: { height: 280, parents: ['cb'] },
+        });
+        const readWhenAsked: string[][] = [];
+        await expect(
+          checkLockupReplay('lockup', 'hex', missing(), chain, {
+            beforeWalk: async () => {
+              readWhenAsked.push(fetchedIds(chain));
+            },
+          }),
+        ).resolves.toBeUndefined();
+        expect(readWhenAsked[0]).toEqual(['lockup']);
+        expect(fetchedIds(chain)).toEqual(['lockup', 'cb']);
+      });
+
+      test('an input already known unique decides without asking', async () => {
+        setReplayForkHeight(200);
+        await checkLockupReplay(
+          'first',
+          'hex',
+          missing(),
+          own({
+            cb: { height: 250, coinbase: true },
+            first: { height: 270, parents: ['cb'] },
+          }),
+        );
+        const beforeWalk = jest.fn(async () => undefined);
+        await expect(
+          checkLockupReplay(
+            'second',
+            'hex',
+            missing(),
+            own({
+              cb: { height: 250, coinbase: true },
+              second: { height: 290, parents: ['cb'] },
+            }),
+            { beforeWalk },
+          ),
+        ).resolves.toBeUndefined();
+        expect(beforeWalk).not.toHaveBeenCalled();
+      });
+
+      test('a refusal there refuses the lockup, with no history read', async () => {
+        setReplayForkHeight(200);
+        const chain = own({
+          cb: { height: 250, coinbase: true },
+          lockup: { height: 280, parents: ['cb'] },
+        });
+        const refusal = await checkLockupReplay(
+          'lockup',
+          'hex',
+          missing(),
+          chain,
+          {
+            beforeWalk: async () => {
+              throw new WalkStopped(
+                'BTC: stopped while it waited for its turn',
+              );
+            },
+          },
+        );
+        expect(refusal).toContain('user lockup lockup');
+        expect(refusal).toContain('stopped while it waited for its turn');
+        expect(fetchedIds(chain)).toEqual(['lockup']);
+      });
+    });
+
     describe('D63: a check stays within its limits', () => {
       // lockup <- t1 <- t2 <- ... <- tN <- cb: shared hops back to a
       // post-fork coinbase, so the walk must go all the way down

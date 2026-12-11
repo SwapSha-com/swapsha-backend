@@ -56,6 +56,13 @@ export type ReplayCheckOptions = {
    * none is given the check makes one with D18_LIMITS.
    */
   budget?: WalkBudget;
+  /**
+   * D59: awaited before the check starts to read the lockup's history
+   * from the node. A lockup that is decided before that (already on the
+   * other chain, valid there, or proven by the lockup itself) never gets
+   * here. A rejection refuses the lockup.
+   */
+  beforeWalk?: () => Promise<void>;
 };
 
 /**
@@ -67,8 +74,8 @@ export type ReplayCheckOptions = {
  * LOCK_WINDOW_POLL_MS, and the walk stops once fewer than
  * MIN_BLOCKS_LEFT_TO_LOCK blocks would be left before the swap's timeout.
  *
- * The walk still holds the chain swap lock while it runs (D59: before
- * SwapSha is public, no swap may wait on another swap's check).
+ * D59 (Dec 11): the check runs outside the chain swap lock (LockupChecks),
+ * so no other swap's claim, expiry or refund waits on it.
  */
 export const watchLockWindow = (
   sendingChain: IChainClient,
@@ -170,6 +177,7 @@ export const checkLockupReplay = async (
         stop: options.stop,
         onVisit: options.onVisit,
         budget: options.budget ?? new WalkBudget(D18_LIMITS),
+        beforeWalk: options.beforeWalk,
       },
       memo,
     );

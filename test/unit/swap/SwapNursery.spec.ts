@@ -1840,6 +1840,117 @@ describe('SwapNursery', () => {
       );
       expect((swapNursery as any).pendingSendApprovals.size).toEqual(0);
     });
+
+    describe('SwapSha D59: the checks run outside the chain swap lock', () => {
+      let releaseChecks!: () => void;
+      let checks: jest.Mock;
+      let checksSpy: jest.SpyInstance;
+
+      const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+      const emitLockup = () =>
+        (swapNursery as any).utxoNursery.emit('chainSwap.lockup', {
+          swap: baseMockChainSwap,
+          transaction: mockTransaction,
+          lockupTransactionVout:
+            baseMockChainSwap.receivingData.transactionVout!,
+          confirmed: true,
+        });
+      const transactionEvents = () =>
+        (swapNursery.emit as jest.Mock).mock.calls.filter(
+          ([event]) => event === 'transaction',
+        );
+
+      beforeEach(() => {
+        const gate = new Promise<void>((resolve) => {
+          releaseChecks = resolve;
+        });
+        checks = jest.fn(() => gate);
+        checksSpy = jest
+          .spyOn(swapNursery as any, 'lockupChecksOutsideLock')
+          .mockReturnValue(checks);
+      });
+
+      afterEach(() => {
+        checksSpy.mockRestore();
+      });
+
+      test('tells the user at once, checks without holding the lock, then locks', async () => {
+        mockGetChainSwapResult = baseMockChainSwap;
+        const seen = new Promise<void>((resolve) => {
+          swapNursery.once('transaction', () => resolve());
+        });
+
+        emitLockup();
+        await seen;
+        await settle();
+
+        expect(checks).toHaveBeenCalledTimes(1);
+        expect(mockHandleChainSwapLockup).not.toHaveBeenCalled();
+        // Other chain swaps can lock, claim, expire and be refunded meanwhile
+        expect(swapNursery.lock.isBusy(SwapNursery.chainSwapLock)).toEqual(
+          false,
+        );
+
+        releaseChecks();
+        await settle();
+
+        expect(mockHandleChainSwapLockup).toHaveBeenCalledTimes(1);
+        expect(mockHandleChainSwapLockup).toHaveBeenCalledWith(
+          mockGetChainSwapResult,
+          SendApprovalAction.Accept,
+        );
+        expect(transactionEvents()).toHaveLength(1);
+      });
+
+      test('reads the swap again after the checks and does not lock one that expired meanwhile', async () => {
+        mockGetChainSwapResult = baseMockChainSwap;
+        const seen = new Promise<void>((resolve) => {
+          swapNursery.once('transaction', () => resolve());
+        });
+
+        emitLockup();
+        await seen;
+        await settle();
+
+        mockGetChainSwapResult = {
+          ...baseMockChainSwap,
+          status: SwapUpdateEvent.SwapExpired,
+        };
+        releaseChecks();
+        await settle();
+
+        expect(mockHandleChainSwapLockup).not.toHaveBeenCalled();
+        expect(SendApprovalHoldRepository.remove).toHaveBeenCalledWith(
+          baseMockChainSwap.id,
+        );
+        expect((swapNursery as any).pendingSendApprovals.size).toEqual(0);
+      });
+
+      test('does not check a swap that is no longer eligible when its transaction is seen', async () => {
+        mockGetChainSwapResult = baseMockChainSwap;
+        let resolveApproval!: (action: SendApprovalAction) => void;
+        (swapNursery as any).sendApprovalHook = {
+          hook: jest.fn().mockReturnValue(
+            new Promise<SendApprovalAction>((resolve) => {
+              resolveApproval = resolve;
+            }),
+          ),
+        };
+
+        emitLockup();
+        await settle();
+        mockGetChainSwapResult = {
+          ...baseMockChainSwap,
+          status: SwapUpdateEvent.SwapExpired,
+        };
+        resolveApproval(SendApprovalAction.Accept);
+        await settle();
+
+        expect(checks).not.toHaveBeenCalled();
+        expect(mockHandleChainSwapLockup).not.toHaveBeenCalled();
+        expect(transactionEvents()).toHaveLength(0);
+      });
+    });
   });
 
   describe('EVM chainSwap.lockup', () => {
