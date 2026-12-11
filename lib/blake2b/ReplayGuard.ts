@@ -1,5 +1,9 @@
 import type { IChainClient } from '../chain/ChainClient';
-import { classifyCoin, rememberUnique, seededMemo } from './ProviderCoins';
+import {
+  classifyNearestFirst,
+  rememberUnique,
+  seededMemo,
+} from './ProviderCoins';
 import {
   D18_LIMITS,
   WalkBudget,
@@ -26,9 +30,9 @@ import { isBlake2bCurrency } from './SighashMode';
  * A rejection there is not proof of safety. Missing inputs may only mean a
  * replayable parent has not been replayed yet, and non-final only means the
  * other chain has not reached the lockup's nLockTime yet. So on any rejection
- * the backend walks the lockup's ancestry on its own chain (classifyCoin, the
- * same walk as the D26 wallet guard) and refuses unless the lockup provably
- * exists on its own chain only.
+ * the backend walks the lockup's ancestry on its own chain (the verdict rules
+ * of the D26 wallet guard, read nearest history first: classifyNearestFirst)
+ * and refuses unless the lockup provably exists on its own chain only.
  */
 
 /**
@@ -166,7 +170,7 @@ export const checkLockupReplay = async (
     // ones, so SwapSha's later claim of this lockup is provable without
     // walking the user's history again
     const memo = seededMemo(ownChain.symbol);
-    const { verdict, reason: why } = await classifyCoin(
+    const { verdict, reason: why } = await classifyNearestFirst(
       ownChain,
       forkHeight,
       blocks,

@@ -63,21 +63,13 @@ const NOUNS: Record<Spendable, string> = {
   peerBlocks: 'old blocks from peers',
 };
 
-/**
- * D63: one check's use of its limits, and the transactions it has fetched,
- * so none is fetched or counted twice. One per check.
- */
+/** D63: one check's use of its limits. One per check. */
 export class WalkBudget {
   public readonly used: Record<Spendable, number> = {
     transactions: 0,
     filters: 0,
     peerBlocks: 0,
   };
-  /** Fetches by txid, kept for the whole check (failed ones too) */
-  public readonly fetched = new Map<string, Promise<RawTransaction>>();
-  /** Conflicting spend checks by txid, kept for the whole check */
-  public readonly conflicts = new Map<string, Promise<unknown>>();
-
   constructor(public readonly limits: WalkLimits = D18_LIMITS) {}
 
   /** Counts one; throws a WalkStopped when the limit is already reached */

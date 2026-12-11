@@ -307,6 +307,239 @@ describe('ReplayGuard (D18)', () => {
         expect(fetched).toEqual(['second']);
       });
     });
+    describe('patch 0073: the nearest proof is found first', () => {
+      type Txs = Record<
+        string,
+        { height: number; coinbase?: boolean; parents?: string[] }
+      >;
+      const fetchedIds = (chain: IChainClient) =>
+        (chain.getRawTransactionVerbose as jest.Mock).mock.calls.map(
+          ([txid]) => txid,
+        );
+      // name1 <- name2 <- ... <- nameN <- end: shared hops, newest first
+      const hops = (txs: Txs, name: string, length: number, end: string) => {
+        for (let i = 1; i <= length; i++) {
+          txs[`${name}${i}`] = {
+            height: 290 - Math.min(i, 80),
+            parents: [i === length ? end : `${name}${i + 1}`],
+          };
+        }
+      };
+
+      // Dec 11, swap kamSb3HUCzy4: the wallet merged coins withdrawn from an
+      // exchange with one received from SwapSha, and the exchange's came first
+      test('a provable coin merged behind a long history passes', async () => {
+        setReplayForkHeight(200);
+        const txs: Txs = {
+          far: { height: 201, coinbase: true },
+          cb: { height: 250, coinbase: true },
+          received: { height: 285, parents: ['cb'] },
+          merge: { height: 295, parents: ['exchange1', 'received'] },
+          lockup: { height: 299, parents: ['merge'] },
+        };
+        hops(txs, 'exchange', 300, 'far');
+        const chain = own(txs);
+        const budget = new WalkBudget();
+        const onProof = jest.fn();
+
+        await expect(
+          checkLockupReplay('lockup', 'hex', missing(), chain, {
+            budget,
+            onProof,
+          }),
+        ).resolves.toBeUndefined();
+        expect(fetchedIds(chain)).toEqual([
+          'lockup',
+          'merge',
+          'exchange1',
+          'received',
+          'exchange2',
+          'cb',
+        ]);
+        expect(budget.used.transactions).toEqual(6);
+        expect(onProof.mock.calls[0][0]).toContain('post-fork coinbase cb');
+      });
+
+      test('a coin SwapSha already knows is unique decides two steps back', async () => {
+        setReplayForkHeight(200);
+        // SwapSha's own lockup of an earlier swap is proven and remembered
+        await expect(
+          checkLockupReplay(
+            'earlier',
+            'hex',
+            missing(),
+            own({
+              cb: { height: 250, coinbase: true },
+              swapshaLockup: { height: 270, parents: ['cb'] },
+              earlier: { height: 271, parents: ['swapshaLockup'] },
+            }),
+          ),
+        ).resolves.toBeUndefined();
+
+        // The user claimed it, merged the claim behind an exchange coin, and
+        // pays a new swap from the merge
+        const txs: Txs = {
+          far: { height: 201, coinbase: true },
+          claim: { height: 280, parents: ['swapshaLockup'] },
+          merge: { height: 295, parents: ['exchange1', 'claim'] },
+          lockup: { height: 299, parents: ['merge'] },
+        };
+        hops(txs, 'exchange', 300, 'far');
+        const chain = own(txs);
+
+        await expect(
+          checkLockupReplay('lockup', 'hex', missing(), chain),
+        ).resolves.toBeUndefined();
+        expect(fetchedIds(chain)).toEqual([
+          'lockup',
+          'merge',
+          'exchange1',
+          'claim',
+        ]);
+      });
+
+      test('reads the history level by level', async () => {
+        setReplayForkHeight(200);
+        const visited: string[] = [];
+        await expect(
+          checkLockupReplay(
+            'lockup',
+            'hex',
+            missing(),
+            own({
+              old: { height: 150, coinbase: true },
+              cb: { height: 250, coinbase: true },
+              a2: { height: 260, parents: ['old'] },
+              b2: { height: 261, parents: ['cb'] },
+              a1: { height: 270, parents: ['a2'] },
+              b1: { height: 271, parents: ['b2'] },
+              lockup: { height: 280, parents: ['a1', 'b1'] },
+            }),
+            { onVisit: (txid) => visited.push(txid) },
+          ),
+        ).resolves.toBeUndefined();
+        expect(visited).toEqual([
+          'lockup',
+          'a1',
+          'b1',
+          'a2',
+          'b2',
+          'old',
+          'cb',
+        ]);
+      });
+
+      test('the limits are spent on near history, across all inputs', async () => {
+        setReplayForkHeight(200);
+        const txs: Txs = {
+          far: { height: 201, coinbase: true },
+          lockup: { height: 299, parents: ['a1', 'b1'] },
+        };
+        hops(txs, 'a', 30, 'far');
+        hops(txs, 'b', 30, 'far');
+        const chain = own(txs);
+
+        const refusal = await checkLockupReplay(
+          'lockup',
+          'hex',
+          missing(),
+          chain,
+          { budget: new WalkBudget({ ...D18_LIMITS, transactions: 10 }) },
+        );
+        expect(refusal).toContain('D63 limit: 10 transactions');
+        expect(fetchedIds(chain)).toEqual([
+          'lockup',
+          'a1',
+          'b1',
+          'a2',
+          'b2',
+          'a3',
+          'b3',
+          'a4',
+          'b4',
+          'a5',
+        ]);
+      });
+
+      test('a coin with no proof anywhere is still refused, with its root cause', async () => {
+        setReplayForkHeight(200);
+        const chain = own({
+          old: { height: 150, coinbase: true },
+          older: { height: 140, coinbase: true },
+          a: { height: 260, parents: ['old'] },
+          b: { height: 261, parents: ['older'] },
+          lockup: { height: 280, parents: ['a', 'b'] },
+        });
+        const onProof = jest.fn();
+        await expect(
+          checkLockupReplay('lockup', 'hex', missing(), chain, { onProof }),
+        ).resolves.toContain(
+          'once its ancestry is replayed: ancestor old confirmed at 150, before the fork',
+        );
+        expect(fetchedIds(chain)).toEqual(['lockup', 'a', 'b', 'old', 'older']);
+        expect(onProof).not.toHaveBeenCalled();
+      });
+
+      describe('on a node without txindex (D38)', () => {
+        const NOT_FOUND = 'No such mempool or blockchain transaction';
+        // The other chain does not have the lockup or anything behind it
+        const noCopy = () =>
+          ({
+            symbol: 'XBT',
+            getRawTransaction: jest.fn(async () => {
+              throw new Error(NOT_FOUND);
+            }),
+            getRawTransactionVerbose: jest.fn(async () => {
+              throw new Error(NOT_FOUND);
+            }),
+            testMempoolAccept: jest.fn(async () => [
+              { allowed: false, 'reject-reason': 'missing-inputs' },
+            ]),
+          }) as unknown as IChainClient;
+        // Like own(), but `gone` is found nowhere
+        const pruned = (txs: Txs) => {
+          const chain = own(txs);
+          const read = chain.getRawTransactionVerbose as jest.Mock;
+          const found = read.getMockImplementation()!;
+          read.mockImplementation(async (txid: string) => {
+            if (txid === 'gone') throw new Error(NOT_FOUND);
+            return found(txid);
+          });
+          return chain;
+        };
+
+        test('a branch that cannot be found does not hide a proof on another', async () => {
+          setReplayForkHeight(200);
+          await expect(
+            checkLockupReplay(
+              'lockup',
+              'hex',
+              noCopy(),
+              pruned({
+                cb: { height: 250, coinbase: true },
+                lockup: { height: 280, parents: ['gone', 'cb'] },
+              }),
+            ),
+          ).resolves.toBeUndefined();
+        });
+
+        test('with no proof elsewhere the coin is unprovable, not called replayable', async () => {
+          setReplayForkHeight(200);
+          const refusal = await checkLockupReplay(
+            'lockup',
+            'hex',
+            noCopy(),
+            pruned({
+              old: { height: 150, coinbase: true },
+              lockup: { height: 280, parents: ['gone', 'old'] },
+            }),
+          );
+          expect(refusal).toContain('cannot fetch ancestor gone');
+          expect(refusal).not.toContain('replayable');
+        });
+      });
+    });
+
     describe('D59: asked before the history is read', () => {
       const fetchedIds = (chain: IChainClient) =>
         (chain.getRawTransactionVerbose as jest.Mock).mock.calls.map(
