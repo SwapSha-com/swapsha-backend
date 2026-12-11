@@ -6,6 +6,7 @@ import { ChainIdentityError } from './ChainIdentity';
 import {
   type FetchHints,
   UnprovableError,
+  type WalkBudget,
   type WalkStop,
   WalkStopped,
   fetchTransaction,
@@ -73,6 +74,13 @@ type Options = {
   stop?: WalkStop;
   /** Patch 0068: told of every transaction the walk visits (progress log) */
   onVisit?: (txid: string, count: number) => void;
+  /**
+   * D63 (D18 only): the check's limits. With one, the walk fetches each
+   * transaction once and counts it, tells onVisit of each fetch, and looks
+   * at all of a transaction's parents for a proof before it walks deeper
+   * into any of them (nearer history first).
+   */
+  budget?: WalkBudget;
 };
 
 /** Testnet default; Boltz raises it on mainnet at startup. */
@@ -290,6 +298,39 @@ const findConflictOnOther = async (
     : { verdict: 'shared', reason: shallow };
 };
 
+/**
+ * What a transaction proves by itself, without its inputs: confirmed before
+ * the fork (shared), a post-fork coinbase, or on the BLAKE2b chain an input
+ * signed with SIGHASH_UNIFIED (unique). Undefined when its inputs decide.
+ */
+const directVerdict = (
+  tx: RawTransaction,
+  tip: number,
+  forkHeight: number,
+  isBlake2b: boolean,
+): Verdict | undefined => {
+  const height =
+    tx.confirmations !== undefined && tx.confirmations > 0
+      ? tip - tx.confirmations + 1
+      : undefined;
+  if (height !== undefined && height < forkHeight) {
+    return {
+      verdict: 'shared',
+      reason: `ancestor ${tx.txid} confirmed at ${height}, before the fork`,
+    };
+  }
+  if (isCoinbase(tx)) {
+    return { verdict: 'unique', reason: `post-fork coinbase ${tx.txid}` };
+  }
+  if (isBlake2b && optsIn(tx)) {
+    return {
+      verdict: 'unique',
+      reason: `${tx.txid} is signed with SIGHASH_UNIFIED`,
+    };
+  }
+  return undefined;
+};
+
 export const classifyCoin = async (
   client: IChainClient,
   forkHeight: number,
@@ -310,23 +351,63 @@ export const classifyCoin = async (
       `${client.symbol} wallet: coin ancestry is longer than ${options.maxVisits ?? 5_000} transactions; cannot prove it exists on this chain only`,
     );
   }
-  const stopReason = options.stop?.();
-  if (stopReason !== undefined) {
-    throw new WalkStopped(
-      `${client.symbol}: the ancestry check stopped after ${visits.count - 1} transaction(s), so the coin is not proven to exist on this chain only: ${stopReason}`,
-    );
+  const stopped = (count: number) => {
+    const stopReason = options.stop?.();
+    if (stopReason !== undefined) {
+      throw new WalkStopped(
+        `${client.symbol}: the ancestry check stopped after ${count} transaction(s), so the coin is not proven to exist on this chain only: ${stopReason}`,
+      );
+    }
+  };
+  const budget = options.budget;
+  stopped(budget?.used.transactions ?? visits.count - 1);
+  if (budget === undefined) {
+    options.onVisit?.(txid, visits.count);
   }
-  options.onVisit?.(txid, visits.count);
+
+  const fetchHints = (more: FetchHints): FetchHints => ({
+    ...more,
+    oracle: options.other,
+    // SHA-256-only history starts at the fork; older is shared history
+    floor: forkHeight,
+    stop: options.stop,
+    budget,
+  });
+  // D63: with a budget, each transaction is fetched once and counted
+  const fetchOnce = (id: string, more: FetchHints): Promise<RawTransaction> => {
+    if (budget === undefined) {
+      return fetchTransaction(client, id, fetchHints(more));
+    }
+    let pending = budget.fetched.get(id);
+    if (pending === undefined) {
+      budget.spend('transactions', client.symbol);
+      options.onVisit?.(id, budget.used.transactions);
+      pending = fetchTransaction(client, id, fetchHints(more));
+      // Kept for a later await; this one only stops an unhandled rejection
+      pending.catch(() => undefined);
+      budget.fetched.set(id, pending);
+    }
+    return pending;
+  };
+  const conflictDepthNow = options.minConflictDepth ?? conflictDepth;
+  const conflictOnce = (of: RawTransaction): Promise<Verdict | undefined> => {
+    if (budget === undefined) {
+      return conflictOnOther(options.other!, of, conflictDepthNow);
+    }
+    let pending = budget.conflicts.get(of.txid) as
+      | Promise<Verdict | undefined>
+      | undefined;
+    if (pending === undefined) {
+      pending = conflictOnOther(options.other!, of, conflictDepthNow);
+      pending.catch(() => undefined);
+      budget.conflicts.set(of.txid, pending);
+    }
+    return pending;
+  };
 
   let tx: RawTransaction;
   try {
-    tx = await fetchTransaction(client, txid, {
-      ...hints,
-      oracle: options.other,
-      // SHA-256-only history starts at the fork; older is shared history
-      floor: forkHeight,
-      stop: options.stop,
-    });
+    tx = await fetchOnce(txid, hints);
   } catch (error) {
     if (error instanceof WalkStopped) throw error;
     const message = `${client.symbol} wallet: cannot fetch ancestor ${txid} to check it against the fork (is txindex=1 set?): ${(error as Error).message ?? error}`;
@@ -336,27 +417,10 @@ export const classifyCoin = async (
       : new ChainIdentityError(message);
   }
 
-  const height =
-    tx.confirmations !== undefined && tx.confirmations > 0
-      ? tip - tx.confirmations + 1
-      : undefined;
-
   let result: Verdict;
-  if (height !== undefined && height < forkHeight) {
-    result = {
-      verdict: 'shared',
-      reason: `ancestor ${txid} confirmed at ${height}, before the fork`,
-    };
-  } else if (isCoinbase(tx)) {
-    result = {
-      verdict: 'unique',
-      reason: `post-fork coinbase ${txid}`,
-    };
-  } else if (options.isBlake2b && optsIn(tx)) {
-    result = {
-      verdict: 'unique',
-      reason: `${txid} is signed with SIGHASH_UNIFIED`,
-    };
+  const direct = directVerdict(tx, tip, forkHeight, options.isBlake2b);
+  if (direct !== undefined) {
+    result = direct;
   } else {
     result = {
       verdict: 'shared',
@@ -370,12 +434,54 @@ export const classifyCoin = async (
       tx.confirmations !== undefined && tx.confirmations > 0
         ? tip - tx.confirmations + 1
         : undefined;
+    const parentHints = (index: number): FetchHints => ({
+      child: {
+        txid: tx.txid,
+        blockhash: tx.blockhash,
+        input: index,
+        height: childHeight,
+        spends: tx.vin[index],
+      },
+      vout: tx.vin[index].vout,
+    });
     // Patch 0068: an input already known unique (earlier in this walk, or a
     // verdict kept from an earlier check) decides at once, before a deep
     // walk of the inputs ahead of it
-    const knownUnique = tx.vin
-      .map((input) => memo.get(input.txid))
-      .find((parent) => parent?.verdict === 'unique');
+    const knownUniqueInput = () =>
+      tx.vin
+        .map((input) => memo.get(input.txid))
+        .find((parent) => parent?.verdict === 'unique');
+    let knownUnique = knownUniqueInput();
+
+    // D63: nearer history first. Look at every parent for a proof of its
+    // own before walking deeper into any one of them: one input from a
+    // post-fork coinbase or an opted-in spend then decides without a walk
+    // through a long history behind the inputs ahead of it.
+    if (budget !== undefined && knownUnique === undefined) {
+      for (const [index, input] of tx.vin.entries()) {
+        if (memo.has(input.txid)) continue;
+        stopped(budget.used.transactions);
+        let parent: RawTransaction;
+        try {
+          parent = await fetchOnce(input.txid, parentHints(index));
+        } catch (error) {
+          if (error instanceof WalkStopped) throw error;
+          // The walk below meets the same error when it gets to this input
+          continue;
+        }
+        let verdict = directVerdict(parent, tip, forkHeight, options.isBlake2b);
+        if (verdict === undefined && options.other !== undefined) {
+          const conflict = await conflictOnce(parent);
+          // A shallow split is only shared for now; the walk decides that
+          if (conflict?.verdict === 'unique') verdict = conflict;
+        }
+        if (verdict === undefined) continue;
+        memo.set(input.txid, verdict);
+        if (verdict.verdict === 'unique') break;
+      }
+      knownUnique = knownUniqueInput();
+    }
+
     if (knownUnique !== undefined) {
       result = knownUnique;
     }
@@ -391,16 +497,7 @@ export const classifyCoin = async (
           options,
           memo,
           visits,
-          {
-            child: {
-              txid: tx.txid,
-              blockhash: tx.blockhash,
-              input: index,
-              height: childHeight,
-              spends: input,
-            },
-            vout: input.vout,
-          },
+          parentHints(index),
         );
       } catch (error) {
         if (!(error instanceof UnprovableError)) throw error;
@@ -414,11 +511,7 @@ export const classifyCoin = async (
     }
     let shallowSplit = false;
     if (result.verdict === 'shared' && options.other !== undefined) {
-      const conflict = await conflictOnOther(
-        options.other,
-        tx,
-        options.minConflictDepth ?? conflictDepth,
-      );
+      const conflict = await conflictOnce(tx);
       if (conflict !== undefined) {
         result = conflict;
         shallowSplit = conflict.verdict === 'shared';

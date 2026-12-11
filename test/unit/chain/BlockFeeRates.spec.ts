@@ -104,31 +104,21 @@ describe('BlockFeeRates', () => {
     expect(statsCalls()).toEqual(6);
   });
 
-  test('reads the blocks themselves when getblockstats is refused', async () => {
-    const block = {
-      tx: [
-        // the coinbase does not count
-        { vin: [{ coinbase: '03' }], vsize: 200 },
-        { vin: [{}], fee: 0.000001, vsize: 100 },
-        { vin: [{}], fee: 0.000012, vsize: 300 },
-        // no fee known (no undo data): left out
-        { vin: [{}], vsize: 500 },
-      ],
-    };
-    const rpc = jest.fn(async (method: string, params?: unknown[]) => {
+  // Patch 0071, after Dec 10
+  test('a failed read only skips that tip, and never reads whole blocks instead', async () => {
+    let tip = 'a';
+    let failStats = true;
+    const rpc = jest.fn(async (method: string) => {
       switch (method) {
         case 'getbestblockhash':
-          return 'tip';
+          return tip;
         case 'getblockheader':
-          return { height: 5 };
+          return { height: tip === 'a' ? 10 : 11 };
         case 'getblockstats':
-          throw new Error('Method not found');
-        case 'getblockhash':
-          return `hash${params![0]}`;
-        case 'getblock':
-          return block;
+          if (failStats) throw new Error('timed out after 120s');
+          return { feerate_percentiles: [1, 3, 5, 7, 9] };
       }
-      throw new Error(method);
+      throw new Error(`unexpected ${method}`);
     });
     const rates = new BlockFeeRates(
       Logger.disabledLogger,
@@ -136,16 +126,62 @@ describe('BlockFeeRates', () => {
       rpc as any,
     );
 
-    // 100 vB at 1 sat/vB and 300 vB at 4: the 25th percentile is 1
-    await expect(rates.get()).resolves.toMatchObject({
-      rate: 1,
-      blocks: [1, 1, 1],
+    await expect(rates.get()).resolves.toBeUndefined();
+    failStats = false;
+    tip = 'b';
+    await expect(rates.get()).resolves.toMatchObject({ rate: 3, tip: 'b' });
+    expect(rpc.mock.calls.map(([method]) => method)).not.toContain('getblock');
+  });
+
+  test('an estimate never waits long for a slow node; the read finishes for later', async () => {
+    let release!: () => void;
+    const slow = new Promise<void>((resolve) => {
+      release = resolve;
     });
-    // getblockstats is tried once, then the blocks are read
+    const rpc = jest.fn(async (method: string) => {
+      switch (method) {
+        case 'getbestblockhash':
+          return 'tip';
+        case 'getblockheader':
+          return { height: 5 };
+        case 'getblockstats':
+          await slow;
+          return { feerate_percentiles: [1, 4, 5, 7, 9] };
+      }
+      throw new Error(method);
+    });
+    const rates = new BlockFeeRates(
+      Logger.disabledLogger,
+      'SHA256',
+      rpc as any,
+      20,
+    );
+
+    const started = Date.now();
+    await expect(rates.get()).resolves.toBeUndefined();
+    expect(Date.now() - started).toBeLessThan(1_000);
+
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await expect(rates.get()).resolves.toMatchObject({ rate: 4 });
+  });
+
+  test('one read at a time', async () => {
+    const rpc = statsRpc('tip', 100, {
+      100: [1, 4, 6, 9, 20],
+      99: [1, 2, 3, 9, 20],
+      98: [1, 3, 5, 9, 20],
+    });
+    const rates = new BlockFeeRates(
+      Logger.disabledLogger,
+      'SHA256',
+      rpc as any,
+    );
+
+    await Promise.all([rates.get(), rates.get(), rates.get()]);
     expect(
-      rpc.mock.calls.filter(([method]) => method === 'getblockstats'),
+      rpc.mock.calls.filter(([method]) => method === 'getbestblockhash'),
     ).toHaveLength(1);
-    expect(rpc).toHaveBeenCalledWith('getblock', ['hash5', 2]);
   });
 
   test('gives undefined and warns once per tip when the node cannot answer', async () => {

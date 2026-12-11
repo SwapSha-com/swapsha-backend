@@ -1,6 +1,11 @@
 import type { IChainClient } from '../chain/ChainClient';
 import { classifyCoin, rememberUnique, seededMemo } from './ProviderCoins';
-import { type WalkStop, rememberTransaction } from './PrunedHistory';
+import {
+  D18_LIMITS,
+  WalkBudget,
+  type WalkStop,
+  rememberTransaction,
+} from './PrunedHistory';
 import { isBlake2bCurrency } from './SighashMode';
 
 /**
@@ -46,6 +51,11 @@ export type ReplayCheckOptions = {
   onVisit?: (txid: string, count: number) => void;
   /** Told why a lockup it passes exists on its own chain only */
   onProof?: (proof: string) => void;
+  /**
+   * D63: the check's limits and what it used of them. One per check; when
+   * none is given the check makes one with D18_LIMITS.
+   */
+  budget?: WalkBudget;
 };
 
 /**
@@ -159,6 +169,7 @@ export const checkLockupReplay = async (
         other: otherChain,
         stop: options.stop,
         onVisit: options.onVisit,
+        budget: options.budget ?? new WalkBudget(D18_LIMITS),
       },
       memo,
     );

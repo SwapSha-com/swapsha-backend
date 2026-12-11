@@ -9,23 +9,26 @@ import { formatError } from '../Utils';
  * hours while blocks took 2 to 3 and up). So SwapSha also reads the blocks.
  *
  * The rate is the median, over the last BLOCKS_READ blocks, of each block's
- * fee rate at the PERCENTILE-th percentile by size: the median keeps one
- * odd block (empty, or one miner's own transactions) from deciding it.
+ * fee rate at the PERCENTILE-th percentile by size (getblockstats): the
+ * median keeps one odd block (empty, or one miner's own transactions) from
+ * deciding it.
+ *
+ * Patch 0071, after Dec 10: a fee estimate never waits on this for more
+ * than READ_WAIT_MS. One read runs at a time; one still running when an
+ * estimate is asked for keeps going and fills the cache for later. A failed
+ * or slow read only skips that tip: it is tried again at the next one, and
+ * whole blocks are never read in its place (on Dec 10 a getblockstats that
+ * timed out on a busy node switched 0069 to reading three whole blocks per
+ * tip, which added to the load before the server went down).
  */
 export const BLOCKS_READ = 3;
 export const PERCENTILE = 25;
+export const READ_WAIT_MS = 2_000;
 
 // getblockstats gives the 10th, 25th, 50th, 75th and 90th percentiles
 const STATS_PERCENTILES = [10, 25, 50, 75, 90];
 
 type Rpc = <T>(method: string, params?: unknown[]) => Promise<T>;
-
-type VerboseBlockTransaction = {
-  fee?: number;
-  vsize?: number;
-  weight?: number;
-  vin: { coinbase?: string }[];
-};
 
 export type BlockFeeRate = {
   /** sat/vB */
@@ -76,19 +79,39 @@ export const median = (values: number[]): number => {
 
 class BlockFeeRates {
   private cached?: BlockFeeRate;
-  // getblockstats is cheap; a node or RPC proxy that refuses it is read
-  // block by block instead (getblock with fees)
-  private useStats = true;
+  private reading?: Promise<BlockFeeRate | undefined>;
   private failedTip?: string;
 
   constructor(
     private readonly logger: Logger,
     private readonly symbol: string,
     private readonly rpc: Rpc,
+    private readonly waitMs = READ_WAIT_MS,
   ) {}
 
-  /** undefined when the blocks cannot be read; never throws */
+  /**
+   * What the last blocks took, or undefined when it is not known yet. Never
+   * throws, and never waits longer than waitMs: a read still running then
+   * is left to finish, and the last known rate (one block old at most, while
+   * it runs) stands in.
+   */
   public get = async (): Promise<BlockFeeRate | undefined> => {
+    this.reading ??= this.read().finally(() => {
+      this.reading = undefined;
+    });
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), this.waitMs);
+    });
+    try {
+      return (await Promise.race([this.reading, late])) ?? this.cached;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  private read = async (): Promise<BlockFeeRate | undefined> => {
     let tip: string | undefined;
     try {
       tip = await this.rpc<string>('getbestblockhash');
@@ -101,7 +124,13 @@ class BlockFeeRates {
       ]);
       const blocks: number[] = [];
       for (let i = 0; i < BLOCKS_READ && height - i >= 0; i++) {
-        blocks.push(await this.blockRate(height - i));
+        const stats = await this.rpc<{ feerate_percentiles: number[] }>(
+          'getblockstats',
+          [height - i, ['feerate_percentiles']],
+        );
+        blocks.push(
+          stats.feerate_percentiles[STATS_PERCENTILES.indexOf(PERCENTILE)],
+        );
       }
 
       this.cached = { rate: median(blocks), tip, height, blocks };
@@ -111,45 +140,11 @@ class BlockFeeRates {
       if (tip === undefined || this.failedTip !== tip) {
         this.failedTip = tip;
         this.logger.warn(
-          `D60: could not read what the last ${BLOCKS_READ} ${this.symbol} blocks took, using the node's estimate only: ${formatError(error)}`,
+          `D60: could not read what the last ${BLOCKS_READ} ${this.symbol} blocks took, using the node's estimate for now: ${formatError(error)}`,
         );
       }
       return undefined;
     }
-  };
-
-  private blockRate = async (height: number): Promise<number> => {
-    if (this.useStats) {
-      try {
-        const stats = await this.rpc<{ feerate_percentiles: number[] }>(
-          'getblockstats',
-          [height, ['feerate_percentiles']],
-        );
-        return stats.feerate_percentiles[STATS_PERCENTILES.indexOf(PERCENTILE)];
-      } catch (error) {
-        this.useStats = false;
-        this.logger.info(
-          `D60: ${this.symbol} node did not answer getblockstats (${formatError(error)}); reading the blocks' fees instead`,
-        );
-      }
-    }
-
-    const hash = await this.rpc<string>('getblockhash', [height]);
-    const block = await this.rpc<{ tx: VerboseBlockTransaction[] }>(
-      'getblock',
-      [hash, 2],
-    );
-    const transactions = block.tx
-      .filter((tx) => tx.vin[0]?.coinbase === undefined)
-      .filter((tx) => tx.fee !== undefined)
-      .map((tx) => {
-        const vsize = tx.vsize ?? Math.ceil((tx.weight ?? 0) / 4);
-        return {
-          vsize,
-          rate: vsize > 0 ? Math.round((tx.fee! * 100_000_000) / vsize) : 0,
-        };
-      });
-    return weightedPercentile(transactions, PERCENTILE);
   };
 }
 

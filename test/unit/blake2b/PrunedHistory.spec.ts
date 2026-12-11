@@ -3,7 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { ChainIdentityError } from '../../../lib/blake2b/ChainIdentity';
 import {
+  D18_LIMITS,
   FILTER_BATCH,
+  WalkBudget,
   WalkStopped,
   fetchTransaction,
   isNotHere,
@@ -465,5 +467,146 @@ describe('patch 0068: stopping the block filter search', () => {
   test('asks for a few filters at a time', () => {
     // Two requests per height must stay below the node's RPC work queue
     expect(FILTER_BATCH * 2).toBeLessThanOrEqual(16);
+  });
+});
+
+describe('D63: what one check may cost', () => {
+  const spends = {
+    txinwitness: [`30${'33'.repeat(70)}01`, `02${'44'.repeat(32)}`],
+  };
+  // Filters are kept by block hash for the whole process: a prefix per test
+  const filterNode = (prefix: string) => {
+    const rpc = jest.fn(async (method: string) => {
+      if (method === 'getblockfilter') return { filter: '00' };
+      throw new Error(`unexpected ${method}`);
+    });
+    const client = {
+      symbol: 'SHA256',
+      rpc,
+      getBlockhash: jest.fn(async (h: number) => `${prefix}${h}`),
+    } as unknown as IChainClient;
+    const filterReads = () =>
+      rpc.mock.calls.filter(([method]) => method === 'getblockfilter').length;
+    return { client, filterReads };
+  };
+
+  test('the limits chosen on Dec 10', () => {
+    expect(D18_LIMITS).toEqual({
+      transactions: 200,
+      filters: 10_000,
+      peerBlocks: 10,
+      filterPauseMs: 50,
+    });
+  });
+
+  test('the block filter search stops at its limit instead of reading on', async () => {
+    const { client, filterReads } = filterNode('limit');
+    const budget = new WalkBudget({
+      ...D18_LIMITS,
+      filters: 20,
+      filterPauseMs: 0,
+    });
+
+    const search = scanFilters(client, 'aa'.repeat(32), {
+      child: { txid: 'bb'.repeat(32), input: 0, height: 979_000, spends },
+      floor: 978_000,
+      budget,
+    });
+    await expect(search).rejects.toBeInstanceOf(WalkStopped);
+    await expect(search).rejects.toThrow('D63 limit: 20 block filters');
+    expect(filterReads()).toEqual(20);
+    expect(budget.used.filters).toEqual(20);
+  });
+
+  test('pauses between batches of filter reads', async () => {
+    const { client } = filterNode('pause');
+    const budget = new WalkBudget({
+      ...D18_LIMITS,
+      filters: FILTER_BATCH * 2,
+      filterPauseMs: 40,
+    });
+
+    const started = Date.now();
+    await expect(
+      scanFilters(client, 'aa'.repeat(32), {
+        child: { txid: 'bb'.repeat(32), input: 0, height: 979_000, spends },
+        floor: 978_000,
+        budget,
+      }),
+    ).rejects.toThrow('D63 limit');
+    // Before the second batch, and before the third (which hits the limit)
+    expect(Date.now() - started).toBeGreaterThanOrEqual(70);
+  });
+
+  test('filters read before are not counted again', async () => {
+    const { client, filterReads } = filterNode('again');
+    const hints = {
+      child: { txid: 'bb'.repeat(32), input: 0, height: 979_000, spends },
+      floor: 978_990,
+    };
+    await expect(
+      scanFilters(client, 'aa'.repeat(32), hints),
+    ).resolves.toBeUndefined();
+    const budget = new WalkBudget({
+      ...D18_LIMITS,
+      filters: 1,
+      filterPauseMs: 0,
+    });
+    await expect(
+      scanFilters(client, 'aa'.repeat(32), { ...hints, budget }),
+    ).resolves.toBeUndefined();
+    expect(filterReads()).toEqual(11);
+    expect(budget.used.filters).toEqual(0);
+  });
+
+  const prunedParent = () =>
+    fakeNode('SHA256', {
+      undo: {
+        [hashAt(490)]: [
+          {
+            txid: 'child',
+            vin: [{ prevout: { height: 210 } }, { prevout: { height: 220 } }],
+          },
+        ],
+      },
+      blocks: { [SEGWIT_TXID]: 220 },
+      pruned: [220],
+      peerHas: [220],
+      hexOf: { [SEGWIT_TXID]: SEGWIT_TX },
+    });
+
+  test('counts each old block asked for from peers', async () => {
+    resetKnownTransactions();
+    const node = prunedParent();
+    const budget = new WalkBudget();
+    await fetchTransaction(node, SEGWIT_TXID, {
+      child: { txid: 'child', blockhash: hashAt(490), input: 1 },
+      budget,
+    });
+    expect(budget.used.peerBlocks).toEqual(1);
+  });
+
+  test('asks no peer for an old block once the limit is reached', async () => {
+    resetKnownTransactions();
+    const node = prunedParent();
+    const budget = new WalkBudget({ ...D18_LIMITS, peerBlocks: 1 });
+    budget.spend('peerBlocks', 'SHA256');
+
+    const fetch = fetchTransaction(node, SEGWIT_TXID, {
+      child: { txid: 'child', blockhash: hashAt(490), input: 1 },
+      budget,
+    });
+    await expect(fetch).rejects.toBeInstanceOf(WalkStopped);
+    await expect(fetch).rejects.toThrow('D63 limit: 1 old blocks from peers');
+    expect(node.calls).not.toContain('getblockfrompeer');
+  });
+
+  test('says what a check used', () => {
+    const budget = new WalkBudget();
+    budget.spend('transactions', 'BTC');
+    budget.spend('filters', 'BTC');
+    expect(budget.describe()).toEqual(
+      '1 of 200 transactions, 1 of 10,000 block filters, 0 of 10 old blocks from peers',
+    );
   });
 });

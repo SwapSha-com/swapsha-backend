@@ -37,6 +37,7 @@ import {
 } from '../Utils';
 import { staleChainReason } from '../blake2b/ChainPace';
 import { quarantineSharedCoins } from '../blake2b/ProviderCoins';
+import { D18_LIMITS, WalkBudget } from '../blake2b/PrunedHistory';
 import {
   MIN_BLOCKS_LEFT_TO_LOCK,
   checkLockupReplay,
@@ -1351,6 +1352,8 @@ class SwapNursery extends TypedEventEmitter<SwapNurseryEvents> {
           (line) => this.logger.info(line),
           `D18 check of Chain Swap ${swap.id}`,
         );
+        // D63: the check stops at these limits so it cannot take the server down
+        const budget = new WalkBudget(D18_LIMITS);
         let replay: string | undefined;
         let proof: string | undefined;
         let outcome = 'stopped by an error';
@@ -1366,13 +1369,14 @@ class SwapNursery extends TypedEventEmitter<SwapNurseryEvents> {
               onProof: (found) => {
                 proof = found;
               },
+              budget,
             },
           );
           outcome = replay === undefined ? 'passed' : 'refused the lockup';
         } finally {
           const { visits, elapsedMs } = progress.stop();
           this.logger.info(
-            `D18 check of Chain Swap ${swap.id} ${outcome} after ${visits} transaction(s) in ${Math.round(elapsedMs / 1000)}s${proof === undefined ? '' : `: ${proof}`}`,
+            `D18 check of Chain Swap ${swap.id} ${outcome} after ${visits} transaction(s) in ${Math.round(elapsedMs / 1000)}s (D63: used ${budget.describe()})${proof === undefined ? '' : `: ${proof}`}`,
           );
         }
         if (replay !== undefined) {

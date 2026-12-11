@@ -28,6 +28,81 @@ export class WalkStopped extends ChainIdentityError {}
 export type WalkStop = () => string | undefined;
 
 /**
+ * D63 (Dec 10): what one check may cost the server. On Dec 10 a D18 check of
+ * a lockup paid from an exchange's hot wallet walked 745 transactions in 47
+ * minutes, reading block filters and asking peers for old blocks the whole
+ * time; the SHA-256 Companion, Lightning and the database fell behind and
+ * the server went down. Any user can pay from such a wallet, so a check now
+ * stops at these limits and refuses the lockup as not proven; the user then
+ * refunds it with SwapSha's help.
+ */
+export type WalkLimits = {
+  /** Transactions fetched on the walk's own chain */
+  transactions: number;
+  /** Block filters read from the node (getblockfilter) */
+  filters: number;
+  /** Old blocks asked for from peers (getblockfrompeer) */
+  peerBlocks: number;
+  /** Pause between batches of block filter reads, so other work gets a turn */
+  filterPauseMs: number;
+};
+
+/** D63: the limits of one D18 check (moderate, chosen Dec 10) */
+export const D18_LIMITS: WalkLimits = {
+  transactions: 200,
+  filters: 10_000,
+  peerBlocks: 10,
+  filterPauseMs: 50,
+};
+
+type Spendable = 'transactions' | 'filters' | 'peerBlocks';
+
+const NOUNS: Record<Spendable, string> = {
+  transactions: 'transactions',
+  filters: 'block filters',
+  peerBlocks: 'old blocks from peers',
+};
+
+/**
+ * D63: one check's use of its limits, and the transactions it has fetched,
+ * so none is fetched or counted twice. One per check.
+ */
+export class WalkBudget {
+  public readonly used: Record<Spendable, number> = {
+    transactions: 0,
+    filters: 0,
+    peerBlocks: 0,
+  };
+  /** Fetches by txid, kept for the whole check (failed ones too) */
+  public readonly fetched = new Map<string, Promise<RawTransaction>>();
+  /** Conflicting spend checks by txid, kept for the whole check */
+  public readonly conflicts = new Map<string, Promise<unknown>>();
+
+  constructor(public readonly limits: WalkLimits = D18_LIMITS) {}
+
+  /** Counts one; throws a WalkStopped when the limit is already reached */
+  public spend = (kind: Spendable, symbol: string) => {
+    if (this.used[kind] >= this.limits[kind]) {
+      throw new WalkStopped(
+        `${symbol}: history too long to check here (D63 limit: ${this.limits[kind]} ${NOUNS[kind]}); the coin is not proven to exist on this chain only`,
+      );
+    }
+    this.used[kind] += 1;
+  };
+
+  public describe = (): string =>
+    (Object.keys(NOUNS) as Spendable[])
+      .map(
+        (kind) =>
+          `${this.used[kind]} of ${this.limits[kind].toLocaleString('en-US')} ${NOUNS[kind]}`,
+      )
+      .join(', ');
+}
+
+/** What a fetch passes down to the block reads: when to stop, what to count */
+type WalkHints = { stop?: WalkStop; budget?: WalkBudget };
+
+/**
  * D38: finding transactions on a node that has no txindex.
  *
  * The SHA-256 Companion on StartOS is pruned and cannot run txindex, so
@@ -281,7 +356,7 @@ const inBlock = async (
   client: IChainClient,
   txid: string,
   blockhash: string,
-  stop?: WalkStop,
+  walk: WalkHints = {},
 ): Promise<RawTransaction | undefined> => {
   const rpc = rpcOf(client);
   if (rpc === undefined) return undefined;
@@ -301,7 +376,7 @@ const inBlock = async (
       if (isNotHere(error)) return undefined;
       throw error;
     }
-    if (!(await fetchBlockFromPeer(rpc, blockhash, stop))) {
+    if (!(await fetchBlockFromPeer(client.symbol, rpc, blockhash, walk))) {
       return undefined;
     }
     try {
@@ -326,13 +401,16 @@ const PEER_FETCH_WAIT_MS = 15_000;
 
 /**
  * True once the block is on disk again. Needs a peer that has it. Stops
- * asking further peers once `stop` gives a reason.
+ * asking further peers once `stop` gives a reason. D63: each block asked
+ * for counts against the check's limit.
  */
 const fetchBlockFromPeer = async (
+  symbol: string,
   rpc: Rpc,
   blockhash: string,
-  stop?: WalkStop,
+  { stop, budget }: WalkHints = {},
 ) => {
+  budget?.spend('peerBlocks', symbol);
   let peers: { id: number; servicesnames?: string[] }[];
   try {
     peers = await rpc('getpeerinfo');
@@ -426,6 +504,7 @@ const prevoutHeight = async (
 const fromWallet = async (
   client: IChainClient,
   txid: string,
+  walk: WalkHints = {},
 ): Promise<RawTransaction | undefined> => {
   const rpc = rpcOf(client);
   if (rpc === undefined || typeof client.getWalletTransaction !== 'function') {
@@ -439,7 +518,7 @@ const fromWallet = async (
   }
   if (w?.hex === undefined || txidOfHex(w.hex) !== txid) return undefined;
   if (w.blockhash !== undefined && (w.confirmations ?? 0) > 0) {
-    const confirmed = await inBlock(client, txid, w.blockhash);
+    const confirmed = await inBlock(client, txid, w.blockhash, walk);
     if (confirmed !== undefined) return confirmed;
   }
   return await decoded(client, w.hex, w.confirmations);
@@ -497,6 +576,8 @@ export type FetchHints = {
    * search with a WalkStopped
    */
   stop?: WalkStop;
+  /** D63: counts the block filters and peer blocks read for this check */
+  budget?: WalkBudget;
 };
 
 /** Blocks to try around a height worked out from a tip that may have moved */
@@ -512,12 +593,12 @@ export const localCopy = async (
   txid: string,
   hints: FetchHints = {},
 ): Promise<RawTransaction | undefined> => {
-  const wallet = await fromWallet(client, txid);
+  const wallet = await fromWallet(client, txid, hints);
   if (wallet?.confirmations !== undefined) return wallet;
 
   const seen = knownTransaction(client.symbol, txid);
   if (seen?.blockhash !== undefined) {
-    const tx = await inBlock(client, txid, seen.blockhash);
+    const tx = await inBlock(client, txid, seen.blockhash, hints);
     if (tx !== undefined) return tx;
   }
 
@@ -545,7 +626,7 @@ export const localCopy = async (
   for (const height of heights.flatMap(nearby)) {
     const hash = await heightToHash(client, height);
     if (hash === undefined) continue;
-    const tx = await inBlock(client, txid, hash);
+    const tx = await inBlock(client, txid, hash, hints);
     if (tx !== undefined) {
       rememberTransaction(client.symbol, tx.hex, hash);
       return tx;
@@ -596,6 +677,7 @@ export const scanFilters = async (
     if (hash === undefined) return undefined;
     let filter = filterCache.get(hash);
     if (filter === undefined) {
+      hints.budget?.spend('filters', client.symbol);
       // Throws when the node has no block filter index: the search stops
       filter = (
         await rpc<{ filter: string }>('getblockfilter', [hash, 'basic'])
@@ -616,6 +698,12 @@ export const scanFilters = async (
           `${client.symbol}: the ancestry check stopped while searching block filters for ${txid} at height ${high}: ${stopReason}`,
         );
       }
+      if (hints.budget !== undefined && high !== top) {
+        // D63: let the node serve other work between batches
+        await new Promise((resolve) =>
+          setTimeout(resolve, hints.budget!.limits.filterPauseMs),
+        );
+      }
       const heights: number[] = [];
       for (let h = high; h > high - FILTER_BATCH && h >= floor; h--) {
         heights.push(h);
@@ -623,7 +711,7 @@ export const scanFilters = async (
       const matches = await Promise.all(heights.map(filterAt));
       for (const hash of matches) {
         if (hash === undefined) continue;
-        const tx = await inBlock(client, txid, hash, hints.stop);
+        const tx = await inBlock(client, txid, hash, hints);
         if (tx !== undefined) {
           rememberTransaction(client.symbol, tx.hex, hash);
           return tx;

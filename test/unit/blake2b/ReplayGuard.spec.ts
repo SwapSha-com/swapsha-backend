@@ -1,4 +1,5 @@
 import { resetUniqueCache } from '../../../lib/blake2b/ProviderCoins';
+import { D18_LIMITS, WalkBudget } from '../../../lib/blake2b/PrunedHistory';
 import {
   MIN_BLOCKS_LEFT_TO_LOCK,
   checkLockupReplay,
@@ -300,6 +301,113 @@ describe('ReplayGuard (D18)', () => {
           chain.getRawTransactionVerbose as jest.Mock
         ).mock.calls.map(([txid]) => txid);
         expect(fetched).toEqual(['second']);
+      });
+    });
+    describe('D63: a check stays within its limits', () => {
+      // lockup <- t1 <- t2 <- ... <- tN <- cb: shared hops back to a
+      // post-fork coinbase, so the walk must go all the way down
+      const longChain = (length: number) => {
+        const txs: Record<
+          string,
+          { height: number; coinbase?: boolean; parents?: string[] }
+        > = { cb: { height: 201, coinbase: true } };
+        let below = 'cb';
+        for (let i = length; i >= 1; i--) {
+          txs[`t${i}`] = { height: 202 + (length - i), parents: [below] };
+          below = `t${i}`;
+        }
+        txs.lockup = { height: 299, parents: [below] };
+        return txs;
+      };
+      const fetchedIds = (chain: IChainClient) =>
+        (chain.getRawTransactionVerbose as jest.Mock).mock.calls.map(
+          ([txid]) => txid,
+        );
+
+      test('refuses a lockup whose history is longer than the limit', async () => {
+        setReplayForkHeight(200);
+        const chain = own(longChain(30));
+        const budget = new WalkBudget({ ...D18_LIMITS, transactions: 10 });
+        const refusal = await checkLockupReplay(
+          'lockup',
+          'hex',
+          missing(),
+          chain,
+          { budget },
+        );
+        expect(refusal).toContain('history too long to check here');
+        expect(refusal).toContain('D63 limit: 10 transactions');
+        expect(fetchedIds(chain)).toHaveLength(10);
+      });
+
+      test('the same history passes within the limit', async () => {
+        setReplayForkHeight(200);
+        const budget = new WalkBudget();
+        await expect(
+          checkLockupReplay('lockup', 'hex', missing(), own(longChain(30)), {
+            budget,
+          }),
+        ).resolves.toBeUndefined();
+        expect(budget.used.transactions).toEqual(32);
+      });
+
+      test('a check without a budget of its own still gets the D18 limits', async () => {
+        setReplayForkHeight(200);
+        const chain = own(longChain(250));
+        const refusal = await checkLockupReplay(
+          'lockup',
+          'hex',
+          missing(),
+          chain,
+        );
+        expect(refusal).toContain('D63 limit: 200 transactions');
+        expect(fetchedIds(chain)).toHaveLength(200);
+      });
+
+      test('nearer history first: a later input from a coinbase decides before a long history ahead of it', async () => {
+        setReplayForkHeight(200);
+        const txs = longChain(20);
+        // The lockup spends the long history first and a coinbase second
+        txs.lockup = { height: 299, parents: ['t1', 'cb2'] };
+        txs.cb2 = { height: 250, coinbase: true };
+        const chain = own(txs);
+        const onProof = jest.fn();
+        await expect(
+          checkLockupReplay('lockup', 'hex', missing(), chain, { onProof }),
+        ).resolves.toBeUndefined();
+        expect(fetchedIds(chain)).toEqual(['lockup', 't1', 'cb2']);
+        expect(onProof.mock.calls[0][0]).toContain('post-fork coinbase cb2');
+      });
+
+      test('fetches each transaction once, however it is reached', async () => {
+        setReplayForkHeight(200);
+        const chain = own({
+          cb: { height: 250, coinbase: true },
+          p: { height: 260, parents: ['cb'] },
+          a: { height: 270, parents: ['p'] },
+          b: { height: 271, parents: ['p'] },
+          lockup: { height: 280, parents: ['a', 'b'] },
+        });
+        const budget = new WalkBudget();
+        await expect(
+          checkLockupReplay('lockup', 'hex', missing(), chain, { budget }),
+        ).resolves.toBeUndefined();
+        const ids = fetchedIds(chain);
+        expect(new Set(ids).size).toEqual(ids.length);
+        expect(budget.used.transactions).toEqual(ids.length);
+      });
+
+      test('a parent from before the fork is known shared without walking it', async () => {
+        setReplayForkHeight(200);
+        const chain = own({
+          old: { height: 150, coinbase: true },
+          lockup: { height: 280, parents: ['old'] },
+        });
+        const budget = new WalkBudget();
+        await expect(
+          checkLockupReplay('lockup', 'hex', missing(), chain, { budget }),
+        ).resolves.toContain('confirmed at 150, before the fork');
+        expect(fetchedIds(chain)).toEqual(['lockup', 'old']);
       });
     });
   });
