@@ -45,6 +45,12 @@ import {
   storedReason,
 } from '../blake2b/LockupChecks';
 import { MIN_BLOCKS_LEFT_TO_LOCK, isReplayPair } from '../blake2b/ReplayGuard';
+import {
+  RESTARTED_REASON,
+  type WalletPayment,
+  cutOffByRestart,
+  findWalletPayment,
+} from '../blake2b/RestartedSwaps';
 import type ArkClient from '../chain/ArkClient';
 import type { IChainClient } from '../chain/ChainClient';
 import { LegacyReverseSwapOutputType, etherDecimals } from '../consts/Consts';
@@ -99,6 +105,7 @@ import {
   queryEtherSwapValuesFromLock,
 } from '../wallet/ethereum/contracts/ContractUtils';
 import type Contracts from '../wallet/ethereum/contracts/Contracts';
+import type CoreWalletProvider from '../wallet/providers/CoreWalletProvider';
 import type ERC20WalletProvider from '../wallet/providers/ERC20WalletProvider';
 import ArkNursery from './ArkNursery';
 import ClaimWatcher from './ClaimWatcher';
@@ -1378,6 +1385,133 @@ class SwapNursery extends TypedEventEmitter<SwapNurseryEvents> {
           throw error;
         }
       });
+  };
+
+  // D65: the chain swaps that were paid, confirmed and not locked when this
+  // process started
+  private swapsOpenAtStart: string[] = [];
+
+  /** D65: called once at start with the chain swaps that are not final */
+  public noteSwapsOpenAtStart = (swaps: ChainSwapInfo[]) => {
+    this.swapsOpenAtStart = swaps.filter(cutOffByRestart).map((s) => s.id);
+  };
+
+  /**
+   * D65: settles the swaps a restart cut off (see RestartedSwaps). Called
+   * once, after the startup rescan and a short wait. Each swap is read again
+   * inside the chain swap lock; one that moved on meanwhile, or that the
+   * rescan found again and is checking, is left alone. Never throws.
+   */
+  public settleSwapsCutOffByRestart = async (): Promise<void> => {
+    const ids = this.swapsOpenAtStart;
+    this.swapsOpenAtStart = [];
+
+    for (const id of ids) {
+      try {
+        await this.lock.acquire(
+          SwapNursery.chainSwapLock,
+          'restart',
+          async () => {
+            const swap = await ChainSwapRepository.getChainSwap({ id });
+            if (swap === null || swap === undefined || !cutOffByRestart(swap)) {
+              return;
+            }
+            if (
+              this.lockupChecks.has(id) ||
+              this.pendingSendApprovals.has(id) ||
+              (await SendApprovalHoldRepository.exists(id))
+            ) {
+              return;
+            }
+
+            const symbol = swap.sendingData.symbol;
+            const chainClient = this.currencies.get(symbol)?.chainClient;
+            const wallet = this.walletManager.wallets.get(symbol);
+            if (chainClient === undefined || wallet === undefined) {
+              return;
+            }
+
+            let paid: WalletPayment | undefined;
+            try {
+              paid = await this.findUnrecordedLockup(
+                chainClient,
+                swap.sendingData.lockupAddress,
+                swap.chainSwap.createdAt,
+              );
+            } catch (error) {
+              this.logger.warn(
+                `D65: cannot read the ${symbol} wallet to see whether SwapSha already locked for Chain Swap ${id} before the restart; leaving the swap as it is: ${formatError(error)}`,
+              );
+              return;
+            }
+
+            if (paid !== undefined) {
+              await this.recordUnrecordedLockup(swap, wallet, paid);
+              return;
+            }
+
+            this.logger.warn(
+              `D65: Chain Swap ${id} was cut off by a restart after its payment confirmed and before SwapSha locked; refusing it so the user can refund now`,
+            );
+            await this.lockupFailed(swap, RESTARTED_REASON);
+          },
+        );
+      } catch (error) {
+        this.logger.error(
+          `D65: could not settle Chain Swap ${id} after the restart: ${formatError(error)}`,
+        );
+      }
+    }
+  };
+
+  // Its own method so it can be replaced in tests
+  private findUnrecordedLockup = (
+    chainClient: IChainClient,
+    lockupAddress: string,
+    since: Date,
+  ) => findWalletPayment(chainClient, lockupAddress, since);
+
+  /**
+   * D65: SwapSha's wallet paid this swap's lockup address before the
+   * restart and the swap has no record of it. Record it as lockupUtxo
+   * would have, so the swap carries on. A payment of another amount is not
+   * recorded: the swap stays as it is for the operator to look at.
+   */
+  private recordUnrecordedLockup = async (
+    swap: ChainSwapInfo,
+    wallet: Wallet,
+    paid: WalletPayment,
+  ) => {
+    const symbol = swap.sendingData.symbol;
+    const expected = this.lockupAmount(swap);
+    const provider = wallet.walletProvider as Partial<
+      Pick<CoreWalletProvider, 'describeSent'>
+    >;
+    if (paid.amount !== expected || provider.describeSent === undefined) {
+      this.logger.error(
+        `D65: the ${symbol} wallet paid ${paid.amount} to the lockup address of Chain Swap ${swap.id} in ${paid.transactionId} before the restart, and the swap has no record of it${paid.amount !== expected ? `; the swap expects ${expected}` : ''}. Not recorded and not refused: look at it with Rescue Swap`,
+      );
+      return;
+    }
+
+    const { transaction, vout, fee } = await provider.describeSent(
+      paid.transactionId,
+      swap.sendingData.lockupAddress,
+    );
+    this.logger.warn(
+      `D65: the ${symbol} wallet had already locked ${expected} for Chain Swap ${swap.id} in ${paid.transactionId}:${vout!} before the restart, without a record. Recorded now; the swap carries on`,
+    );
+    this.emit('coins.sent', {
+      transaction: transaction!,
+      swap: await WrappedSwapRepository.setServerLockupTransaction(
+        swap,
+        paid.transactionId,
+        expected,
+        fee!,
+        vout!,
+      ),
+    });
+    await this.chainSwapSigner.registerForClaim(swap);
   };
 
   private handleChainSwapLockup = async (

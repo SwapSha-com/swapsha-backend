@@ -370,6 +370,8 @@ jest.mock('../../../lib/swap/SwapNursery', () => {
   return jest.fn().mockImplementation(() => ({
     lock: new InstrumentedLock('swapNursery'),
     init: jest.fn().mockImplementation(async () => {}),
+    // SwapSha D65
+    noteSwapsOpenAtStart: jest.fn(),
   }));
 });
 

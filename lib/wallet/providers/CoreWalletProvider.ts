@@ -95,6 +95,16 @@ class CoreWalletProvider implements WalletProviderInterface {
     return await this.handleCoreTransaction(transactionId, address);
   };
 
+  /**
+   * SwapSha D65: a transaction this wallet sent earlier, in the shape
+   * sendToAddress gives, with the output that pays `address`.
+   */
+  public describeSent = (
+    transactionId: string,
+    address: string,
+  ): Promise<SentTransaction> =>
+    this.handleCoreTransaction(transactionId, address);
+
   private handleCoreTransaction = async (
     transactionId: string,
     address: string,

@@ -43,6 +43,7 @@ import {
 import { setSeenFile } from './blake2b/PrunedHistory';
 import { setReplayForkHeight } from './blake2b/ReplayGuard';
 import { adoptRescues } from './blake2b/RescueRecords';
+import { RESTART_GRACE_MS } from './blake2b/RestartedSwaps';
 import { setSighashMode } from './blake2b/SighashMode';
 import { watchWalk } from './blake2b/WalkProgress';
 import ArkClient from './chain/ArkClient';
@@ -578,6 +579,14 @@ class Boltz {
 
       await Promise.all(rescanPromises);
       this.logger.info('Finished rescanning');
+
+      // SwapSha D65: swaps cut off by the restart are refused so their users
+      // can refund now. After a short wait, so that a swap the rescan found
+      // again is in its normal check by then and is left to it.
+      const settle = setTimeout(() => {
+        void this.service.swapManager.nursery.settleSwapsCutOffByRestart();
+      }, RESTART_GRACE_MS);
+      settle.unref?.();
     } catch (error) {
       this.logger.error(`Could not initialize Boltz: ${formatError(error)}`);
       console.log(error);

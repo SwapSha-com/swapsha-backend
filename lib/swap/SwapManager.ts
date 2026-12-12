@@ -33,6 +33,9 @@ import {
   getUnixTime,
   splitPairId,
 } from '../Utils';
+import { staleChainReason } from '../blake2b/ChainPace';
+import { checkInvoiceChain } from '../blake2b/LightningIdentity';
+import { isBlake2bCurrency } from '../blake2b/SighashMode';
 import type { Timeouts } from '../chain/ArkClient';
 import ArkClient from '../chain/ArkClient';
 import { LegacyReverseSwapOutputType } from '../consts/Consts';
@@ -63,9 +66,6 @@ import ScriptPubKeyRepository from '../db/repositories/ScriptPubKeyRepository';
 import SwapRepository from '../db/repositories/SwapRepository';
 import TransactionLabelRepository from '../db/repositories/TransactionLabelRepository';
 import { msatToSat } from '../lightning/ChannelUtils';
-import { staleChainReason } from '../blake2b/ChainPace';
-import { checkInvoiceChain } from '../blake2b/LightningIdentity';
-import { isBlake2bCurrency } from '../blake2b/SighashMode';
 import type { HopHint, LightningClient } from '../lightning/LightningClient';
 import type NotificationClient from '../notifications/NotificationClient';
 import type { SwapFees } from '../rates/FeeProvider';
@@ -349,6 +349,8 @@ class SwapManager {
       pendingChainSwaps,
       arkStartupSubscriptions,
     );
+    // SwapSha D65: the chain swaps a restart cut off, settled after the rescan
+    this.nursery.noteSwapsOpenAtStart(pendingChainSwaps);
     await this.subscribeStartupArkAddresses(arkStartupSubscriptions);
 
     for (const currency of this.currencies.values()) {

@@ -211,6 +211,9 @@ export class LockupChecks {
     await entry.done;
   };
 
+  /** True while a check of this swap is running or kept (D65) */
+  public has = (swapId: string): boolean => this.entries.has(swapId);
+
   /** The finished check of this lockup, once; undefined when there is none */
   public take = (
     swapId: string,

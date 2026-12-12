@@ -1953,6 +1953,170 @@ describe('SwapNursery', () => {
     });
   });
 
+  describe('SwapSha D65: swaps cut off by a restart', () => {
+    const cutOff = {
+      id: 'cut-off-swap',
+      pair: 'BTC/BTC',
+      type: SwapType.Chain,
+      status: SwapUpdateEvent.TransactionConfirmed,
+      createdRefundSignature: false,
+      chainSwap: { createdAt: new Date('2026-12-10T18:00:00Z') },
+      sendingData: {
+        transactionId: null,
+        expectedAmount: 100_000,
+        symbol: 'BTC',
+        lockupAddress: 'bcrt1lockup',
+      },
+      receivingData: {
+        transactionId: 'user-lockup',
+        transactionVout: 0,
+      },
+    } as unknown as ChainSwapInfo;
+
+    let lockupFailedSpy: jest.SpyInstance;
+    let findSpy: jest.SpyInstance;
+
+    beforeEach(() => {
+      lockupFailedSpy = jest
+        .spyOn(swapNursery as any, 'lockupFailed')
+        .mockResolvedValue(undefined);
+      findSpy = jest
+        .spyOn(swapNursery as any, 'findUnrecordedLockup')
+        .mockResolvedValue(undefined);
+    });
+
+    afterEach(() => {
+      jest.clearAllMocks();
+      delete mockWallet.walletProvider;
+    });
+
+    test('notes only the swaps that were paid, confirmed and not locked', () => {
+      swapNursery.noteSwapsOpenAtStart([
+        cutOff,
+        { ...cutOff, id: 'unpaid', status: SwapUpdateEvent.SwapCreated },
+        {
+          ...cutOff,
+          id: 'locked',
+          sendingData: { ...cutOff.sendingData, transactionId: 'ours' },
+        },
+      ] as unknown as ChainSwapInfo[]);
+
+      expect((swapNursery as any).swapsOpenAtStart).toEqual(['cut-off-swap']);
+    });
+
+    test('refuses a swap cut off by the restart, after looking in the wallet', async () => {
+      swapNursery.noteSwapsOpenAtStart([cutOff]);
+      mockGetChainSwapResult = cutOff;
+
+      await swapNursery.settleSwapsCutOffByRestart();
+
+      expect(findSpy).toHaveBeenCalledTimes(1);
+      expect(findSpy).toHaveBeenCalledWith(
+        mockCurrency.chainClient,
+        'bcrt1lockup',
+        new Date('2026-12-10T18:00:00Z'),
+      );
+      expect(lockupFailedSpy).toHaveBeenCalledTimes(1);
+      expect(lockupFailedSpy).toHaveBeenCalledWith(
+        cutOff,
+        expect.stringMatching(/^RESTARTED: /),
+      );
+    });
+
+    test('settles them once', async () => {
+      swapNursery.noteSwapsOpenAtStart([cutOff]);
+      mockGetChainSwapResult = cutOff;
+
+      await swapNursery.settleSwapsCutOffByRestart();
+      await swapNursery.settleSwapsCutOffByRestart();
+
+      expect(lockupFailedSpy).toHaveBeenCalledTimes(1);
+    });
+
+    test('leaves a swap that moved on since the start', async () => {
+      swapNursery.noteSwapsOpenAtStart([cutOff]);
+      mockGetChainSwapResult = {
+        ...cutOff,
+        status: SwapUpdateEvent.TransactionServerMempool,
+        sendingData: { ...cutOff.sendingData, transactionId: 'ours' },
+      };
+
+      await swapNursery.settleSwapsCutOffByRestart();
+
+      expect(findSpy).not.toHaveBeenCalled();
+      expect(lockupFailedSpy).not.toHaveBeenCalled();
+    });
+
+    test('leaves a swap the rescan found again and is checking', async () => {
+      swapNursery.noteSwapsOpenAtStart([cutOff]);
+      mockGetChainSwapResult = cutOff;
+      await (swapNursery as any).lockupChecks.run(
+        'cut-off-swap',
+        'user-lockup',
+        async () => ({ lockupId: 'user-lockup' }),
+      );
+
+      await swapNursery.settleSwapsCutOffByRestart();
+
+      expect(findSpy).not.toHaveBeenCalled();
+      expect(lockupFailedSpy).not.toHaveBeenCalled();
+    });
+
+    test('leaves the swap as it is when the wallet cannot be read', async () => {
+      swapNursery.noteSwapsOpenAtStart([cutOff]);
+      mockGetChainSwapResult = cutOff;
+      findSpy.mockRejectedValueOnce(new Error('wallet not loaded'));
+
+      await swapNursery.settleSwapsCutOffByRestart();
+
+      expect(lockupFailedSpy).not.toHaveBeenCalled();
+      expect(mockLogger.warn).toHaveBeenCalledWith(
+        expect.stringContaining('leaving the swap as it is'),
+      );
+    });
+
+    test('records a lockup the wallet had already sent, and does not refuse', async () => {
+      swapNursery.noteSwapsOpenAtStart([cutOff]);
+      mockGetChainSwapResult = cutOff;
+      findSpy.mockResolvedValueOnce({
+        transactionId: 'our-lockup',
+        amount: 100_000,
+      });
+      const describeSent = jest
+        .fn()
+        .mockResolvedValue({ transaction: {}, vout: 1, fee: 210 });
+      mockWallet.walletProvider = { describeSent };
+
+      await swapNursery.settleSwapsCutOffByRestart();
+
+      expect(lockupFailedSpy).not.toHaveBeenCalled();
+      expect(describeSent).toHaveBeenCalledWith('our-lockup', 'bcrt1lockup');
+      expect(
+        WrappedSwapRepository.setServerLockupTransaction,
+      ).toHaveBeenCalledWith(cutOff, 'our-lockup', 100_000, 210, 1);
+      expect(mockChainSwapSigner.registerForClaim).toHaveBeenCalledWith(cutOff);
+    });
+
+    test('a wallet payment of another amount is neither recorded nor refused', async () => {
+      swapNursery.noteSwapsOpenAtStart([cutOff]);
+      mockGetChainSwapResult = cutOff;
+      findSpy.mockResolvedValueOnce({
+        transactionId: 'odd-payment',
+        amount: 90_000,
+      });
+      const describeSent = jest.fn();
+      mockWallet.walletProvider = { describeSent };
+
+      await swapNursery.settleSwapsCutOffByRestart();
+
+      expect(lockupFailedSpy).not.toHaveBeenCalled();
+      expect(describeSent).not.toHaveBeenCalled();
+      expect(
+        WrappedSwapRepository.setServerLockupTransaction,
+      ).not.toHaveBeenCalled();
+    });
+  });
+
   describe('EVM chainSwap.lockup', () => {
     test('should prevent second lockup when EVM nursery emits duplicate chain lockup', async () => {
       const listeners: Record<string, (...args: any[]) => Promise<void>> = {};
