@@ -1,5 +1,5 @@
 import type Logger from '../../Logger';
-import { fromProtoInt, minutesToMilliseconds } from '../../Utils';
+import { formatError, fromProtoInt, minutesToMilliseconds } from '../../Utils';
 import type {
   HopHint,
   RoutingHintsProvider,
@@ -33,9 +33,25 @@ class RoutingHintsLnd implements RoutingHintsProvider {
       `Fetching channels for routing hints provider of ${this.name} every ${RoutingHintsLnd.channelFetchInterval} minutes`,
     );
 
-    this.interval = setInterval(async () => {
+    this.interval = setInterval(
+      this.refresh,
+      minutesToMilliseconds(RoutingHintsLnd.channelFetchInterval),
+    );
+  };
+
+  /**
+   * SwapSha (L1): the timed update. A node that cannot answer (seen Dec 9:
+   * Lightning Fork came back with its wallet locked) must not end in an
+   * unhandled rejection; the last channel list stays until the next try.
+   */
+  private refresh = async (): Promise<void> => {
+    try {
       await this.update();
-    }, minutesToMilliseconds(RoutingHintsLnd.channelFetchInterval));
+    } catch (error) {
+      this.logger.warn(
+        `Could not update the channel list of ${this.name} for routing hints, keeping the last one: ${formatError(error)}`,
+      );
+    }
   };
 
   public stop = (): void => {

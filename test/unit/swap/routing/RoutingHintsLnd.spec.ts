@@ -125,6 +125,18 @@ describe('RoutingHintsProvider', () => {
     expect(provider['interval']).toBeUndefined();
   });
 
+  // SwapSha (L1): seen Dec 9, Lightning Fork back with its wallet locked
+  test('a timed update that fails is not thrown', async () => {
+    mockListChannels.mockRejectedValueOnce(new Error('wallet locked'));
+
+    await expect(provider['refresh']()).resolves.toBeUndefined();
+    expect(mockListChannels).toHaveBeenCalledTimes(1);
+
+    // The next one works again
+    await expect(provider['refresh']()).resolves.toBeUndefined();
+    expect(mockListChannels).toHaveBeenCalledTimes(2);
+  });
+
   test('should update private channel list', async () => {
     await provider['update']();
 

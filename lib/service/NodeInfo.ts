@@ -2,7 +2,7 @@ import type { Job } from 'node-schedule';
 import { scheduleJob } from 'node-schedule';
 import type { CurrencyConfig } from '../Config';
 import type Logger from '../Logger';
-import { stringify } from '../Utils';
+import { formatError, stringify } from '../Utils';
 import type { NodeType } from '../db/models/ReverseSwap';
 import type {
   ChannelInfo,
@@ -57,7 +57,15 @@ class NodeInfo {
   public init = () => {
     this.job = scheduleJob('0 0 * * *', async () => {
       this.logger.debug('Updating lightning node stats');
-      await this.update();
+      // SwapSha (L1): a node that cannot answer must not end in an unhandled
+      // rejection; the last stats stay until the next day's try
+      try {
+        await this.update();
+      } catch (error) {
+        this.logger.warn(
+          `Could not update lightning node stats, keeping the last ones: ${formatError(error)}`,
+        );
+      }
     });
 
     return this.update();
