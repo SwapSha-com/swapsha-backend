@@ -5,6 +5,7 @@ import type { Arguments } from 'yargs';
 import type { PrometheusConfig } from './Prometheus';
 import { deepMerge, getServiceDataDir, resolveHome } from './Utils';
 import type { PaceBounds } from './blake2b/ChainPace';
+import type { MarketRateConfig } from './blake2b/MarketRate';
 import type { ArkConfig } from './chain/ArkClient';
 import { Network } from './consts/Enums';
 import Errors from './consts/Errors';
@@ -189,6 +190,10 @@ type GrpcConfig = {
 
 type RatesConfig = {
   interval: number;
+
+  // SwapSha D69, D70: one pair's rate follows a market price
+  // (lib/blake2b/MarketRate.ts)
+  market?: MarketRateConfig;
 };
 
 type NotificationConfig = {

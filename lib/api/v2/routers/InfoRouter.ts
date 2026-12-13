@@ -80,6 +80,22 @@ class InfoRouter extends RouterBase {
      */
     router.get('/warnings', this.handleError(this.getWarnings));
 
+    /**
+     * @openapi
+     * /rate:
+     *   get:
+     *     description: SwapSha. Where the rate comes from (a market price, the operator, or the configuration), how old the last market price is and whether new swaps are made
+     *     tags: [Info]
+     *     responses:
+     *       '200':
+     *         description: The state of the rate
+     *         content:
+     *           application/json:
+     *             schema:
+     *               type: object
+     */
+    router.get('/rate', this.handleError(this.getMarketRate));
+
     return router;
   };
 
@@ -93,6 +109,9 @@ class InfoRouter extends RouterBase {
 
   private getWarnings = (_req: Request, res: Response) =>
     successResponse(res, this.service.getWarnings());
+
+  private getMarketRate = (_req: Request, res: Response) =>
+    successResponse(res, this.service.getMarketRate());
 }
 
 export default InfoRouter;

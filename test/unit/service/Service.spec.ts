@@ -580,6 +580,9 @@ jest.mock('../../../lib/rates/RateProvider', () => {
     has: jest
       .fn()
       .mockImplementation((pair) => ['BTC/BTC', 'LTC/BTC'].includes(pair)),
+    // SwapSha D69, D73: no market feed and no operator rate in these tests
+    operatorRate: jest.fn().mockReturnValue(undefined),
+    marketRateStatus: jest.fn().mockReturnValue({ mode: 'fixed' }),
   }));
 });
 

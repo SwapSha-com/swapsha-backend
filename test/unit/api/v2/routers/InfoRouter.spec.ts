@@ -21,6 +21,13 @@ describe('InfoRouter', () => {
     getWarnings: jest
       .fn()
       .mockReturnValue(['really', 'concerning', 'warnings']),
+    getMarketRate: jest.fn().mockReturnValue({
+      mode: 'market',
+      pair: 'BTC/SHA256',
+      state: 'fresh',
+      newSwaps: true,
+      rate: 0.00273,
+    }),
   } as unknown as Service;
 
   const infoRouter = new InfoRouter(Logger.disabledLogger, service);
@@ -38,7 +45,7 @@ describe('InfoRouter', () => {
     expect(router).not.toBeUndefined();
 
     expect(Router).toHaveBeenCalledTimes(1);
-    expect(mockedRouter.get).toHaveBeenCalledTimes(3);
+    expect(mockedRouter.get).toHaveBeenCalledTimes(4);
     expect(mockedRouter.get).toHaveBeenCalledWith('/infos', expect.anything());
     expect(mockedRouter.get).toHaveBeenCalledWith(
       '/version',
@@ -48,6 +55,7 @@ describe('InfoRouter', () => {
       '/warnings',
       expect.anything(),
     );
+    expect(mockedRouter.get).toHaveBeenCalledWith('/rate', expect.anything());
   });
 
   test('should get version', () => {
@@ -76,5 +84,16 @@ describe('InfoRouter', () => {
 
     expect(res.status).toHaveBeenCalledWith(200);
     expect(res.json).toHaveBeenCalledWith(service.getWarnings());
+  });
+
+  // SwapSha D69 to D74
+  test('should get the state of the rate', () => {
+    const res = mockResponse();
+    infoRouter['getMarketRate'](mockRequest(), res);
+
+    expect(service.getMarketRate).toHaveBeenCalledTimes(1);
+
+    expect(res.status).toHaveBeenCalledWith(200);
+    expect(res.json).toHaveBeenCalledWith(service.getMarketRate());
   });
 });

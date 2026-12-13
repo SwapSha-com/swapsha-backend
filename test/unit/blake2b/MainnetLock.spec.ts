@@ -1,9 +1,12 @@
 import {
+  checkFreshPrice,
   checkSwapsAllowed,
   mainnetLockReason,
   operatorPauseReason,
+  priceReason,
   setMainnetLock,
   setOperatorPause,
+  setPriceGate,
   swapsTurnedDownReason,
 } from '../../../lib/blake2b/MainnetLock';
 
@@ -12,6 +15,7 @@ describe('MainnetLock', () => {
     delete process.env.SWAPSHA_ALLOW_MAINNET;
     setMainnetLock([]);
     setOperatorPause(false);
+    setPriceGate(undefined);
   });
 
   test.each([
@@ -117,6 +121,57 @@ describe('MainnetLock', () => {
       expect(setOperatorPause(false)).toBeUndefined();
       expect(swapsTurnedDownReason()).toBeUndefined();
       expect(() => checkSwapsAllowed()).not.toThrow();
+    });
+  });
+
+  describe('the price gate (D72, D74)', () => {
+    const stale =
+      'New swaps are paused: the last market price from xbt.live is 6 minutes old; swaps already made carry on';
+
+    test('is not there until it is set', () => {
+      expect(priceReason()).toBeUndefined();
+      expect(swapsTurnedDownReason()).toBeUndefined();
+      expect(() => checkSwapsAllowed()).not.toThrow();
+      expect(() => checkFreshPrice()).not.toThrow();
+    });
+
+    test('is asked each time, so swaps stop and start with the price', () => {
+      let reason: string | undefined = undefined;
+      setPriceGate(() => reason);
+
+      expect(() => checkSwapsAllowed()).not.toThrow();
+      expect(() => checkFreshPrice()).not.toThrow();
+
+      reason = stale;
+      expect(priceReason()).toEqual(stale);
+      expect(swapsTurnedDownReason()).toEqual(stale);
+      expect(() => checkSwapsAllowed()).toThrow(stale);
+      expect(() => checkFreshPrice()).toThrow(stale);
+
+      reason = undefined;
+      expect(() => checkSwapsAllowed()).not.toThrow();
+      expect(() => checkFreshPrice()).not.toThrow();
+    });
+
+    test('lets a step of a swap made earlier through, but not a new quote', () => {
+      setPriceGate(() => stale);
+
+      expect(() => checkSwapsAllowed(true)).not.toThrow();
+      expect(() => checkFreshPrice()).toThrow(stale);
+    });
+
+    test('is one reason among the others', () => {
+      setOperatorPause(true);
+      setPriceGate(() => stale);
+
+      expect(swapsTurnedDownReason()).toEqual(
+        `${operatorPauseReason}. ${stale}`,
+      );
+
+      // The operator's pause alone does not stop a new quote
+      setPriceGate(undefined);
+      expect(() => checkFreshPrice()).not.toThrow();
+      expect(() => checkSwapsAllowed()).toThrow(operatorPauseReason);
     });
   });
 });

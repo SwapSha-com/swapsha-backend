@@ -224,6 +224,7 @@ class Service {
       this.walletManager,
       this.routingFee,
       this.getFeeEstimation,
+      config.rates.market,
     );
 
     this.logger.debug(
@@ -724,6 +725,9 @@ class Service {
   };
 
   public getWarnings = (): ServiceWarning[] => [];
+
+  /** SwapSha D69 to D74: where the rate comes from and how fresh it is */
+  public getMarketRate = () => this.rateProvider.marketRateStatus();
 
   public getNodes = () => this.nodeInfo.uris;
 
@@ -2361,6 +2365,14 @@ class Service {
     );
 
     const rate = getRate(pairRate, side, true);
+
+    // SwapSha D73: a swap made at the operator's hand-set rate says so
+    const operatorRate = this.rateProvider.operatorRate(args.pairId);
+    if (operatorRate !== undefined) {
+      this.logger.warn(
+        `Chain swap with preimage hash ${getHexString(args.preimageHash)} is made at the operator rate ${operatorRate}, not the market rate`,
+      );
+    }
 
     const { feePercent, baseFee } = this.swapManager.renegotiator.getFees(
       args.pairId,

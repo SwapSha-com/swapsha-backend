@@ -8,6 +8,14 @@ import {
   splitPairId,
   stringify,
 } from '../Utils';
+import { setPriceGate } from '../blake2b/MainnetLock';
+import {
+  type MarketRateConfig,
+  MarketRateFeed,
+  type MarketRateStatus,
+  marketRateDefaults,
+} from '../blake2b/MarketRate';
+import { parseSocks, torGetJson } from '../blake2b/TorHttp';
 import ArkClient from '../chain/ArkClient';
 import {
   CurrencyType,
@@ -62,6 +70,9 @@ class RateProvider {
 
   private timer!: any;
 
+  // SwapSha D69: the feed of the pair whose rate follows the market
+  private marketRate?: MarketRateFeed;
+
   constructor(
     private readonly logger: Logger,
     private readonly rateUpdateInterval: number,
@@ -70,6 +81,9 @@ class RateProvider {
     private readonly walletManager: WalletManager,
     private readonly routingFee: RoutingFee,
     getFeeEstimation: (symbol: string) => Promise<Map<string, number>>,
+    private readonly marketRateConfig?: MarketRateConfig,
+    // For tests: how the market price is fetched, in place of Tor
+    private readonly marketRateFetch?: (url: string) => Promise<unknown>,
   ) {
     this.feeProvider = new FeeProvider(
       this.logger,
@@ -115,6 +129,8 @@ class RateProvider {
       this.pairConfigs.set(getPairId(pair), pair);
     });
 
+    let marketPair: PairConfig | undefined;
+
     await this.updateMinerFees();
 
     for (const pair of pairs) {
@@ -140,6 +156,9 @@ class RateProvider {
         this.forProviders((provider) =>
           provider.setHardcodedPair(pair, this.swapTypes.get(id)!),
         );
+      } else if (this.marketRateConfig?.pair === id) {
+        // SwapSha D69: the pair is set once the market feed has a rate
+        marketPair = pair;
       } else {
         this.dataAggregator.registerPair(pair.base, pair.quote);
 
@@ -191,6 +210,18 @@ class RateProvider {
 
     await this.updateRates();
 
+    if (this.marketRateConfig !== undefined) {
+      if (marketPair === undefined) {
+        // Fails closed: a pair with a fixed rate in the config would
+        // silently not follow the market
+        throw new Error(
+          `rates.market names the pair ${this.marketRateConfig.pair}, which has to be configured without a rate of its own`,
+        );
+      }
+
+      await this.startMarketRate(this.marketRateConfig, marketPair);
+    }
+
     this.logger.debug(
       `Updating rates every ${this.rateUpdateInterval} minutes`,
     );
@@ -202,6 +233,84 @@ class RateProvider {
 
   public disconnect = (): void => {
     clearInterval(this.timer);
+
+    if (this.marketRate !== undefined) {
+      this.marketRate.stop();
+      setPriceGate(undefined);
+    }
+  };
+
+  /**
+   * SwapSha D69 to D74: where the rate comes from and whether there is a
+   * price to make swaps at; `fixed` for a rate written in the config
+   */
+  public marketRateStatus = (): MarketRateStatus | { mode: 'fixed' } =>
+    this.marketRate?.status() ?? { mode: 'fixed' };
+
+  /** The operator's hand-set rate while it is in force (D73) */
+  public operatorRate = (pairId: string): number | undefined =>
+    this.marketRateConfig?.pair === pairId
+      ? this.marketRate?.operator()?.rate
+      : undefined;
+
+  /**
+   * SwapSha D69: the pair gets each new rate the same way a rate written in
+   * the config is set, the path every mainnet swap so far has taken. The
+   * pair hash changes with the rate, so a request built on the old one is
+   * turned down and the client asks again.
+   */
+  private startMarketRate = async (
+    config: MarketRateConfig,
+    pair: PairConfig,
+  ): Promise<void> => {
+    const id = getPairId(pair);
+
+    let fetchPrice = this.marketRateFetch;
+    if (fetchPrice === undefined) {
+      if (config.torSocks === undefined || config.torSocks === '') {
+        // D74: through Tor only. Without a proxy there is no price and no
+        // new swap, but the backend still starts: swaps already made need it
+        this.logger.warn(
+          `No Tor proxy is configured, so ${id} gets no market price and new swaps are turned down`,
+        );
+        fetchPrice = () =>
+          Promise.reject(
+            new Error('this server has no Tor proxy to ask through'),
+          );
+      } else {
+        const proxy = parseSocks(config.torSocks);
+        const timeoutMs =
+          (config.timeoutSeconds ?? marketRateDefaults.timeoutSeconds) * 1000;
+        fetchPrice = (url) => torGetJson(url, proxy, timeoutMs);
+      }
+    }
+
+    this.marketRate = new MarketRateFeed(
+      config,
+      fetchPrice,
+      (rate) => {
+        pair.rate = rate;
+        this.hardcodedPairs.add(id);
+
+        const swapTypes = this.swapTypes.get(id)!;
+        this.forProviders((provider) =>
+          provider.setHardcodedPair(pair, swapTypes),
+        );
+        this.forProviders((provider) =>
+          provider.updateHardcodedPair(id, swapTypes),
+        );
+
+        this.logger.silly(`Rate of ${id} is now ${rate}`);
+      },
+      Date.now,
+      (message) => this.logger.info(message),
+    );
+    setPriceGate(() => this.marketRate?.reason());
+
+    this.logger.info(
+      `The rate of ${id} follows ${this.marketRate.url}, asked through Tor every ${this.marketRate.intervalMs / 1000} seconds`,
+    );
+    await this.marketRate.start();
   };
 
   /**

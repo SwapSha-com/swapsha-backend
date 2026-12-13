@@ -62,9 +62,26 @@ export const setOperatorPause = (paused: boolean): string | undefined => {
   return pauseReason;
 };
 
+let priceGate: (() => string | undefined) | undefined;
+
+/**
+ * SwapSha D72, D74: with a rate that follows the market, new swaps are made
+ * only while there is a price fresh enough to use. The gate is asked each
+ * time and says why not, or undefined; lib/blake2b/MarketRate.ts answers it.
+ * Undefined takes the gate away.
+ */
+export const setPriceGate = (
+  gate: (() => string | undefined) | undefined,
+): void => {
+  priceGate = gate;
+};
+
+/** Why there is no price to make a swap or a new quote at, or undefined */
+export const priceReason = (): string | undefined => priceGate?.();
+
 /** Why new swaps are turned down, or undefined when they are not */
 export const swapsTurnedDownReason = (): string | undefined => {
-  const reasons = [reason, pauseReason].filter(
+  const reasons = [reason, pauseReason, priceReason()].filter(
     (entry): entry is string => entry !== undefined,
   );
   return reasons.length === 0 ? undefined : reasons.join('. ');
@@ -80,5 +97,17 @@ export const checkSwapsAllowed = (forExistingSwap = false): void => {
   const turnedDown = forExistingSwap ? reason : swapsTurnedDownReason();
   if (turnedDown !== undefined) {
     throw new Error(turnedDown);
+  }
+};
+
+/**
+ * Throws when there is no price fresh enough to agree an amount at. For a
+ * new quote on a swap made earlier: the operator's pause lets that through,
+ * a missing price cannot.
+ */
+export const checkFreshPrice = (): void => {
+  const missing = priceReason();
+  if (missing !== undefined) {
+    throw new Error(missing);
   }
 };

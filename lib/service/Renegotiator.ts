@@ -2,6 +2,7 @@ import { parseTransaction } from '../Core';
 import type Logger from '../Logger';
 import { isTxConfirmed } from '../Utils';
 import { chainLimitAmount, chainSwapRate } from '../blake2b/ChainRate';
+import { checkFreshPrice } from '../blake2b/MainnetLock';
 import type { OrderSide } from '../consts/Enums';
 import {
   CurrencyType,
@@ -274,6 +275,10 @@ class Renegotiator {
       extraFee?: number;
     }
   > => {
+    // SwapSha D72: a new quote is a new price agreement; none without a
+    // price fresh enough to use
+    checkFreshPrice();
+
     const referral =
       swap.chainSwap.referral === null || swap.chainSwap.referral === undefined
         ? null
