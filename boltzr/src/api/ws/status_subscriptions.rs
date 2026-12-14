@@ -2,6 +2,7 @@ use crate::api::ws::{offer_subscriptions::ConnectionId, types::SwapStatus};
 use dashmap::DashMap;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -118,8 +119,22 @@ impl StatusSubscriptions {
                     msg = status_tx.recv() => {
                         match msg {
                             Ok(msg) => msg,
-                            Err(err) => {
-                                tracing::error!("Error receiving status update: {}", err);
+                            // SwapSha (Dec 13): every sender is gone, which is what happens
+                            // while the backend stops. `recv` then answers at once, every
+                            // time, so going round again wrote the same error line more than
+                            // four million times in half a minute and pushed everything else
+                            // out of the log. Nothing can arrive on a closed channel: stop
+                            Err(RecvError::Closed) => {
+                                tracing::warn!(
+                                    "Status update channel closed: stopping status subscriptions forward loop"
+                                );
+                                break;
+                            }
+                            Err(RecvError::Lagged(skipped)) => {
+                                tracing::warn!(
+                                    "Status subscriptions lagged behind by {} status updates",
+                                    skipped
+                                );
                                 continue;
                             }
                         }
@@ -214,6 +229,26 @@ mod tests {
     async fn test_new() {
         let (subscriptions, _, _) = create_status_subscriptions();
         assert_eq!(subscriptions.swaps.len(), 0);
+        assert_eq!(subscriptions.subscriptions.len(), 0);
+    }
+
+    // SwapSha (Dec 13): with every sender gone the forward loop has to end. Before, it went
+    // round without a pause; on this single-threaded test runtime nothing else got a turn
+    // then, so this test would not come back
+    #[tokio::test]
+    async fn test_forward_updates_stops_when_channel_is_closed() {
+        let (subscriptions, status_tx, _cancellation_token) = create_status_subscriptions();
+        drop(status_tx);
+
+        let result = tokio::time::timeout(Duration::from_millis(500), async {
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(result.is_ok());
+
+        // The subscriptions themselves are untouched
         assert_eq!(subscriptions.subscriptions.len(), 0);
     }
 
