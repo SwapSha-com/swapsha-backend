@@ -1314,8 +1314,9 @@ class SwapNursery extends TypedEventEmitter<SwapNurseryEvents> {
     });
   };
 
-  // D59: history walks of different swaps take turns
-  private readonly walkTurns = new WalkTurns();
+  // D59: history walks of different swaps take turns. Public for D78: the
+  // check of a coin before a swap takes its turn behind the swaps' walks
+  public readonly walkTurns = new WalkTurns();
   // D59: the finished check of each swap's lockup, until its lockup uses it
   private readonly lockupChecks = new LockupChecks();
 

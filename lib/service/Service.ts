@@ -33,7 +33,9 @@ import {
 import ApiErrors from '../api/Errors';
 import { checkPreimageHashLength, errorsNotToLog } from '../api/Utils';
 import { staleChainReason } from '../blake2b/ChainPace';
+import { type CoinCheckState, CoinChecks } from '../blake2b/CoinCheck';
 import { checkSwapsAllowed } from '../blake2b/MainnetLock';
+import { isReplayPair } from '../blake2b/ReplayGuard';
 import type { Timeouts as ArkTimeouts } from '../chain/ArkClient';
 import type ArkClient from '../chain/ArkClient';
 import ElementsClient from '../chain/ElementsClient';
@@ -772,6 +774,43 @@ class Service {
   /**
    * Gets a hex encoded transaction from a transaction hash on the specified network
    */
+  // D78: made on first use, so the swaps' walks and these share turns
+  private coinChecks?: CoinChecks;
+
+  /**
+   * D78: whether a coin of `symbol` would pass D18 when a swap is paid with
+   * it: the state of the check of the transaction that made it. Starts the
+   * check when none runs. Undefined: too many checks are waiting.
+   */
+  public checkCoin = (
+    symbol: string,
+    transactionId: string,
+    vout?: number,
+  ): CoinCheckState | undefined => {
+    const currency = getCurrency(this.currencies, symbol);
+    const other = [...this.currencies.values()].find(
+      (candidate) =>
+        candidate.chainClient !== undefined &&
+        isReplayPair(symbol, candidate.symbol),
+    );
+    if (
+      currency.chainClient === undefined ||
+      other?.chainClient === undefined
+    ) {
+      throw Errors.NOT_SUPPORTED_BY_SYMBOL(symbol);
+    }
+
+    this.coinChecks ??= new CoinChecks(this.swapManager.nursery.walkTurns, {
+      logger: this.logger,
+    });
+    return this.coinChecks.ask(
+      currency.chainClient,
+      other.chainClient,
+      transactionId,
+      vout,
+    );
+  };
+
   public getTransaction = async (
     symbol: string,
     transactionHash: string,

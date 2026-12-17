@@ -287,6 +287,43 @@ class ChainRouter extends RouterBase {
 
     /**
      * @openapi
+     * /chain/{currency}/coin/{id}/check:
+     *   get:
+     *     tags: [Chain]
+     *     description: SwapSha D78. Whether a swap paid with a coin would pass the replay check (D18), asked before the swap is made. Starts the check of the transaction that made the coin when none runs, and gives its state.
+     *     parameters:
+     *       - in: path
+     *         name: currency
+     *         required: true
+     *         schema:
+     *           type: string
+     *       - in: path
+     *         name: id
+     *         required: true
+     *         schema:
+     *           type: string
+     *         description: Id of the transaction that made the coin
+     *       - in: query
+     *         name: vout
+     *         schema:
+     *           type: integer
+     *         description: An output of that transaction that is unspent
+     *     responses:
+     *       '200':
+     *         description: The state of the check (checking, proven or unproven)
+     *       '400':
+     *         description: Error that caused the request to fail
+     *         content:
+     *           application/json:
+     *             schema:
+     *               $ref: '#/components/schemas/ErrorResponse'
+     *       '429':
+     *         description: Too many checks are waiting
+     */
+    router.get('/:currency/coin/:id/check', this.handleError(this.checkCoin));
+
+    /**
+     * @openapi
      * /chain/{currency}/transaction:
      *   post:
      *     tags: [Chain]
@@ -422,6 +459,36 @@ class ChainRouter extends RouterBase {
 
     const tx = await this.service.getTransaction(currency, id);
     successResponse(res, { hex: tx.hex, confirmations: tx.confirmations });
+  };
+
+  private checkCoin = (req: Request, res: Response) => {
+    const currency = this.getCurrencyFromPath(req);
+    const id = String(req.params.id ?? '');
+    const vout = req.query.vout;
+    // Answered here and not through errorResponse, which logs the request's
+    // path: nothing about a user's coins goes into the log (D36)
+    const refuse = (status: number, error: string) => {
+      res.status(status).json({ error });
+    };
+    if (!/^[0-9a-fA-F]{64}$/.test(id)) {
+      refuse(400, 'not a transaction id');
+      return;
+    }
+    if (vout !== undefined && !/^\d{1,6}$/.test(String(vout))) {
+      refuse(400, 'vout is not a number');
+      return;
+    }
+
+    const state = this.service.checkCoin(
+      currency,
+      id.toLowerCase(),
+      vout === undefined ? undefined : Number(vout),
+    );
+    if (state === undefined) {
+      refuse(429, 'Too many checks are waiting. Try again in a minute.');
+      return;
+    }
+    successResponse(res, state);
   };
 
   private postTransaction = async (req: Request, res: Response) => {

@@ -49,6 +49,7 @@ describe('ChainRouter', () => {
     },
 
     getTransaction: jest.fn().mockResolvedValue({ hex: 'txHex' }),
+    checkCoin: jest.fn().mockReturnValue({ state: 'proven', reason: 'why' }),
     broadcastTransaction: jest.fn().mockResolvedValue('txId'),
     getFeeEstimation: jest
       .fn()
@@ -112,7 +113,7 @@ describe('ChainRouter', () => {
 
     expect(Router).toHaveBeenCalledTimes(1);
 
-    expect(mockedRouter.get).toHaveBeenCalledTimes(7);
+    expect(mockedRouter.get).toHaveBeenCalledTimes(8);
     expect(mockedRouter.get).toHaveBeenCalledWith('/fees', expect.anything());
     expect(mockedRouter.get).toHaveBeenCalledWith(
       '/heights',
@@ -136,6 +137,10 @@ describe('ChainRouter', () => {
     );
     expect(mockedRouter.get).toHaveBeenCalledWith(
       '/:currency/contracts',
+      expect.anything(),
+    );
+    expect(mockedRouter.get).toHaveBeenCalledWith(
+      '/:currency/coin/:id/check',
       expect.anything(),
     );
 
@@ -282,6 +287,65 @@ describe('ChainRouter', () => {
     expect(res.status).toHaveBeenCalledWith(200);
     expect(res.json).toHaveBeenCalledWith({
       hex: (await service.getTransaction(currency, id)).hex,
+    });
+  });
+
+  // SwapSha D78
+  describe('the check of a coin before a swap', () => {
+    const id = 'AB'.repeat(32);
+
+    test('asks the service, with the id in lower case and the output', () => {
+      const res = mockResponse();
+      chainRouter['checkCoin'](
+        mockRequest(undefined, { vout: '1' }, { id, currency: 'SHA256' }),
+        res,
+      );
+
+      expect(service.checkCoin).toHaveBeenCalledWith(
+        'SHA256',
+        id.toLowerCase(),
+        1,
+      );
+      expect(res.status).toHaveBeenCalledWith(200);
+      expect(res.json).toHaveBeenCalledWith({ state: 'proven', reason: 'why' });
+    });
+
+    test('the output is optional', () => {
+      chainRouter['checkCoin'](
+        mockRequest(undefined, {}, { id, currency: 'SHA256' }),
+        mockResponse(),
+      );
+      expect(service.checkCoin).toHaveBeenCalledWith(
+        'SHA256',
+        id.toLowerCase(),
+        undefined,
+      );
+    });
+
+    test.each([
+      [{ id: 'nope', currency: 'SHA256' }, {}, 'not a transaction id'],
+      [{ id, currency: 'SHA256' }, { vout: 'x' }, 'vout is not a number'],
+    ])('refuses what is not a coin', (params, query, error) => {
+      const res = mockResponse();
+      chainRouter['checkCoin'](mockRequest(undefined, query, params), res);
+
+      expect(service.checkCoin).not.toHaveBeenCalled();
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(res.json).toHaveBeenCalledWith({ error });
+    });
+
+    test('says so when too many checks are waiting', () => {
+      (service.checkCoin as jest.Mock).mockReturnValueOnce(undefined);
+      const res = mockResponse();
+      chainRouter['checkCoin'](
+        mockRequest(undefined, {}, { id, currency: 'SHA256' }),
+        res,
+      );
+
+      expect(res.status).toHaveBeenCalledWith(429);
+      expect(res.json).toHaveBeenCalledWith({
+        error: 'Too many checks are waiting. Try again in a minute.',
+      });
     });
   });
 
