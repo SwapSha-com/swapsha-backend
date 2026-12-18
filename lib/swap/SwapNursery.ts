@@ -35,7 +35,7 @@ import {
   getRate,
   splitPairId,
 } from '../Utils';
-import { staleChainReason } from '../blake2b/ChainPace';
+import { chainPaceReason, staleChainReason } from '../blake2b/ChainPace';
 import {
   LockupChecks,
   WalkTurns,
@@ -1572,6 +1572,19 @@ class SwapNursery extends TypedEventEmitter<SwapNurseryEvents> {
           `Refusing to lock for Chain Swap ${swap.id}: ${reason}`,
         );
         await this.lockupFailed(swap, reason);
+        return;
+      }
+
+      // Review finding H1 (Dec 18): the pace guard, once more right before
+      // SwapSha locks. A chain running far faster or slower than its bounds
+      // is how the two time limits are turned against each other; the user
+      // refunds their lockup with SwapSha's help.
+      const pace = await chainPaceReason([subject.sending, subject.receiving]);
+      if (pace !== undefined) {
+        this.logger.error(
+          `Refusing to lock for Chain Swap ${swap.id}: ${pace}`,
+        );
+        await this.lockupFailed(swap, storedReason(pace));
         return;
       }
     }

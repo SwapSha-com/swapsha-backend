@@ -32,7 +32,7 @@ import {
 } from '../Utils';
 import ApiErrors from '../api/Errors';
 import { checkPreimageHashLength, errorsNotToLog } from '../api/Utils';
-import { staleChainReason } from '../blake2b/ChainPace';
+import { chainPaceReason, staleChainReason } from '../blake2b/ChainPace';
 import { type CoinCheckState, CoinChecks } from '../blake2b/CoinCheck';
 import { checkSwapsAllowed, swapsStatus } from '../blake2b/MainnetLock';
 import { isReplayPair } from '../blake2b/ReplayGuard';
@@ -2362,6 +2362,30 @@ class Service {
       getCurrency(this.currencies, receiving),
     ];
 
+    if (isReplayPair(sending, receiving)) {
+      // Review finding M2 (Dec 18): for a swap made without an amount the
+      // page can only check SwapSha's lockup against a number taken from
+      // that same lockup. Between the two chains every swap names its amount
+      if (
+        args.userLockAmount === undefined &&
+        args.serverLockAmount === undefined
+      ) {
+        throw new Error(
+          'A swap needs an amount: swaps without one are turned off on this SwapSha',
+        );
+      }
+
+      // Review finding H1 (Dec 18): no swap starts while either chain's
+      // pace is outside its bounds; checked again before SwapSha locks
+      const pace = await chainPaceReason([
+        sendingCurrency.chainClient,
+        receivingCurrency.chainClient,
+      ]);
+      if (pace !== undefined) {
+        throw new Error(pace);
+      }
+    }
+
     switch (sendingCurrency.type) {
       case CurrencyType.Ark:
       case CurrencyType.Liquid:
@@ -2401,10 +2425,11 @@ class Service {
         SwapVersion.Taproot,
       )
     )[0];
-    const receivingTimeoutBlockDelta = TimeoutDeltaProvider.convertBlocks(
+    // Review finding H1: sized against a swing of either chain's pace too
+    const receivingTimeoutBlockDelta = TimeoutDeltaProvider.chainSwapUserBlocks(
       sending,
       receiving,
-      sendingTimeoutBlockDelta * 1.5,
+      sendingTimeoutBlockDelta,
     );
 
     const rate = getRate(pairRate, side, true);

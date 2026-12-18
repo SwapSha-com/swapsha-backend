@@ -39,8 +39,13 @@ import { isBlake2bCurrency } from './SighashMode';
  * Patch 0068: blocks that must be left before the swap's timeout on the
  * sending chain when the checks end, or SwapSha does not lock. With fewer,
  * the user has little or no time to claim before SwapSha may refund itself.
+ *
+ * Review finding M4 (Dec 18): it was 3, which on a chain at three minutes a
+ * block can be under ten minutes, and a claim that has not confirmed by the
+ * timeout can be answered with SwapSha's refund. Now 8 of the 18 blocks
+ * SwapSha's lockup lasts (the package's timeoutDelta.chain, 180 minutes).
  */
-export const MIN_BLOCKS_LEFT_TO_LOCK = 3;
+export const MIN_BLOCKS_LEFT_TO_LOCK = 8;
 
 /** Patch 0068: how often the lock window's chain height is read */
 export const LOCK_WINDOW_POLL_MS = 30_000;

@@ -1,8 +1,3 @@
-import {
-  blocksToOutlast,
-  blocksWithin,
-  getPaceBounds,
-} from '../blake2b/ChainPace';
 import type { ConfigType, SwapConfig } from '../Config';
 import type Logger from '../Logger';
 import {
@@ -14,6 +9,12 @@ import {
   splitPairId,
   stringify,
 } from '../Utils';
+import {
+  blocksToOutlast,
+  blocksToOutlastSwing,
+  blocksWithin,
+  getPaceBounds,
+} from '../blake2b/ChainPace';
 import type { IChainClient } from '../chain/ChainClient';
 import ElementsClient from '../chain/ElementsClient';
 import {
@@ -101,6 +102,26 @@ class TimeoutDeltaProvider {
       TimeoutDeltaProvider.pace(toSymbol),
     );
   };
+
+  /**
+   * Review finding H1 (Dec 18): the user's leg of a chain swap, in blocks
+   * of `toSymbol`, for SwapSha's leg of `blocks` on `fromSymbol`. The larger
+   * of the margin used so far (one and a half times, at the measured paces)
+   * and what a swing of either chain's pace asks for.
+   */
+  public static chainSwapUserBlocks = (
+    fromSymbol: string,
+    toSymbol: string,
+    blocks: number,
+  ): number =>
+    Math.max(
+      TimeoutDeltaProvider.convertBlocks(fromSymbol, toSymbol, blocks * 1.5),
+      blocksToOutlastSwing(
+        blocks,
+        TimeoutDeltaProvider.pace(fromSymbol),
+        TimeoutDeltaProvider.pace(toSymbol),
+      ),
+    );
 
   public static minutesToSeconds = (minutes: number) => Math.ceil(minutes * 60);
 
@@ -413,7 +434,8 @@ class TimeoutDeltaProvider {
 
     // SwapSha D30: and the chain at its fastest
     const minTimeout = Math.ceil(
-      finalExpiry / TimeoutDeltaProvider.pace(chainCurrency).fastMinutesPerBlock,
+      finalExpiry /
+        TimeoutDeltaProvider.pace(chainCurrency).fastMinutesPerBlock,
     );
 
     if (minTimeout > chainTimeout.swapMaximal) {
