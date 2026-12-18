@@ -34,7 +34,7 @@ import ApiErrors from '../api/Errors';
 import { checkPreimageHashLength, errorsNotToLog } from '../api/Utils';
 import { staleChainReason } from '../blake2b/ChainPace';
 import { type CoinCheckState, CoinChecks } from '../blake2b/CoinCheck';
-import { checkSwapsAllowed } from '../blake2b/MainnetLock';
+import { checkSwapsAllowed, swapsStatus } from '../blake2b/MainnetLock';
 import { isReplayPair } from '../blake2b/ReplayGuard';
 import type { Timeouts as ArkTimeouts } from '../chain/ArkClient';
 import type ArkClient from '../chain/ArkClient';
@@ -729,7 +729,11 @@ class Service {
   public getWarnings = (): ServiceWarning[] => [];
 
   /** SwapSha D69 to D74: where the rate comes from and how fresh it is */
-  public getMarketRate = () => this.rateProvider.marketRateStatus();
+  public getMarketRate = () => ({
+    ...this.rateProvider.marketRateStatus(),
+    // Dec 18: whether new swaps are made at all, for the page's alert
+    swaps: swapsStatus(),
+  });
 
   public getNodes = () => this.nodeInfo.uris;
 

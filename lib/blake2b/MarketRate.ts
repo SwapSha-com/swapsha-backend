@@ -302,7 +302,7 @@ export class MarketRateFeed {
         until - started <= PAUSE_MAX_MS
       ) {
         throw new MarketRateError(
-          `price requests are paused for a test until ${new Date(until).toISOString()}`,
+          `price requests are paused for a test until ${new Date(until).toISOString().slice(11, 16)} UTC`,
         );
       }
 

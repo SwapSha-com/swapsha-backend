@@ -33,7 +33,9 @@ export const mainnetLockReason = (
     return undefined;
   }
 
-  return `New swaps are turned down: mainnet stays off until Phase 5 (Blueprint D7, D37), and ${locked.join(', ')} ${locked.length === 1 ? 'is' : 'are'} configured for mainnet or an unknown network`;
+  // Dec 18: a user reads this when a swap is refused, so it is in plain
+  // words; it named blueprint decisions and a phase until then
+  return `New swaps are turned down on this SwapSha: its operator has not turned on swaps with real coins (${locked.join(', ')} ${locked.length === 1 ? 'is' : 'are'} on mainnet or an unknown network)`;
 };
 
 /** Sets the lock from the configured currencies; returns its reason */
@@ -85,6 +87,21 @@ export const swapsTurnedDownReason = (): string | undefined => {
     (entry): entry is string => entry !== undefined,
   );
   return reasons.length === 0 ? undefined : reasons.join('. ');
+};
+
+/**
+ * For the swap page (Dec 18): whether new swaps are made and, if not, which
+ * kind of reason comes first: the operator has them off, the operator
+ * paused them, or there is no price fresh enough. The page shows a bar and
+ * greys its button out, so nobody fills a swap in only to be refused.
+ */
+export type SwapsStatus = { open: boolean; why?: 'off' | 'paused' | 'price' };
+
+export const swapsStatus = (): SwapsStatus => {
+  if (reason !== undefined) return { open: false, why: 'off' };
+  if (pauseReason !== undefined) return { open: false, why: 'paused' };
+  if (priceReason() !== undefined) return { open: false, why: 'price' };
+  return { open: true };
 };
 
 /**

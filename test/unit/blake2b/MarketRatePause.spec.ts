@@ -48,8 +48,9 @@ describe('MarketRate pause (a test of D72)', () => {
     await made.poll();
     expect(asked()).toEqual(1);
     expect(made.status()).toMatchObject({ state: 'fresh', newSwaps: true });
-    expect(made.status().requests.lastError).toContain(
-      'price requests are paused for a test until',
+    // The time as a person reads it, not a machine's stamp
+    expect(made.status().requests.lastError).toMatch(
+      /^price requests are paused for a test until \d\d:\d\d UTC$/,
     );
 
     // Past one minute the last price is still used; past five it is not

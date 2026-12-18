@@ -7,6 +7,7 @@ import {
   setMainnetLock,
   setOperatorPause,
   setPriceGate,
+  swapsStatus,
   swapsTurnedDownReason,
 } from '../../../lib/blake2b/MainnetLock';
 
@@ -42,7 +43,7 @@ describe('MainnetLock', () => {
           { symbol: 'SHA256', network: 'regtest' },
         ]),
       ).toEqual(
-        `New swaps are turned down: mainnet stays off until Phase 5 (Blueprint D7, D37), and BTC (${network}) is configured for mainnet or an unknown network`,
+        `New swaps are turned down on this SwapSha: its operator has not turned on swaps with real coins (BTC (${network}) is on mainnet or an unknown network)`,
       );
     },
   );
@@ -53,13 +54,13 @@ describe('MainnetLock', () => {
         { symbol: 'BTC', network: 'mainnet' },
         { symbol: 'SHA256', network: 'mainnet' },
       ]),
-    ).toContain('BTC (mainnet), SHA256 (mainnet) are configured');
+    ).toContain('(BTC (mainnet), SHA256 (mainnet) are on mainnet');
   });
 
   test('fails closed on a network name it cannot read', () => {
     expect(
       mainnetLockReason([{ symbol: 'BTC', network: 'bitcoinMoon' }]),
-    ).toContain('BTC (bitcoinMoon) is configured');
+    ).toContain('(BTC (bitcoinMoon) is on mainnet or an unknown network)');
   });
 
   test('SWAPSHA_ALLOW_MAINNET=1 lifts it (Phase 5)', () => {
@@ -112,7 +113,9 @@ describe('MainnetLock', () => {
       setMainnetLock([{ symbol: 'BTC', network: 'mainnet' }]);
       setOperatorPause(true);
       const turnedDown = swapsTurnedDownReason()!;
-      expect(turnedDown).toContain('mainnet stays off until Phase 5');
+      expect(turnedDown).toContain(
+        'its operator has not turned on swaps with real coins',
+      );
       expect(turnedDown).toContain(operatorPauseReason);
     });
 
@@ -172,6 +175,29 @@ describe('MainnetLock', () => {
       setPriceGate(undefined);
       expect(() => checkFreshPrice()).not.toThrow();
       expect(() => checkSwapsAllowed()).toThrow(operatorPauseReason);
+    });
+  });
+
+  // Dec 18: what the swap page is told, for its alert and its button
+  describe('the status for the swap page', () => {
+    test('open when nothing turns swaps down', () => {
+      expect(swapsStatus()).toEqual({ open: true });
+    });
+
+    test('names the first kind of reason: off, then paused, then the price', () => {
+      setPriceGate(() => 'no price');
+      expect(swapsStatus()).toEqual({ open: false, why: 'price' });
+
+      setOperatorPause(true);
+      expect(swapsStatus()).toEqual({ open: false, why: 'paused' });
+
+      setMainnetLock([{ symbol: 'BTC', network: 'mainnet' }]);
+      expect(swapsStatus()).toEqual({ open: false, why: 'off' });
+    });
+
+    test('a refusal reads in plain words, with no project shorthand', () => {
+      const text = mainnetLockReason([{ symbol: 'BTC', network: 'mainnet' }])!;
+      expect(text).not.toMatch(/Phase|Blueprint|D\d/);
     });
   });
 });
