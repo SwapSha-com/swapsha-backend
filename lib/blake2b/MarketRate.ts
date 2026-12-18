@@ -14,6 +14,11 @@
  * D73: `operatorRate` is a rate set by hand, in force until its time runs
  * out; the price is asked for all the while, so the market rate is ready
  * the moment it ends. Only the operator's own build of the package sets it.
+ *
+ * A test of D72 on a running server (Dec 18): while `pauseFile` holds a time
+ * that has not passed, no request is made and each one counts as failed, so
+ * the price ages and new swaps pause as they would if xbt.live or Tor were
+ * down. Only the operator's own build writes that file.
  */
 export const XBT_LIVE_NAME = 'xbt.live';
 export const XBT_LIVE_URL = 'https://xbt.live/api/widget';
@@ -39,7 +44,32 @@ export type MarketRateConfig = {
   timeoutSeconds?: number;
 
   operatorRate?: OperatorRate;
+
+  // A JSON file, { "until": unix milliseconds }: until then no price is
+  // asked for (a test of the pause). Missing or unreadable: not paused
+  pauseFile?: string;
 };
+
+/** The time in `file` until which requests are paused, if it is a time */
+export const readPauseFile = (
+  file: string | undefined,
+  read: (path: string) => string,
+): number | undefined => {
+  if (file === undefined || file === '') {
+    return undefined;
+  }
+  try {
+    const until = (JSON.parse(read(file)) as { until?: unknown }).until;
+    return typeof until === 'number' && Number.isFinite(until)
+      ? until
+      : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/** A pause may not be asked for longer than this, whatever the file says */
+export const PAUSE_MAX_MS = 60 * 60_000;
 
 export const marketRateDefaults = {
   intervalSeconds: 30,
@@ -192,6 +222,8 @@ export class MarketRateFeed {
     private readonly onRate: (rate: number) => void,
     private readonly now: () => number = Date.now,
     private readonly log: (message: string) => void = () => {},
+    // The time until which no request is made (a test of the pause)
+    private readonly pausedUntil: () => number | undefined = () => undefined,
   ) {
     const seconds = (
       key: keyof typeof marketRateDefaults,
@@ -262,6 +294,18 @@ export class MarketRateFeed {
     this.requests.total++;
 
     try {
+      const until = this.pausedUntil();
+      // A time further off than a test can ask for is not a pause
+      if (
+        until !== undefined &&
+        until > started &&
+        until - started <= PAUSE_MAX_MS
+      ) {
+        throw new MarketRateError(
+          `price requests are paused for a test until ${new Date(until).toISOString()}`,
+        );
+      }
+
       const price = parseXbtLive(
         await this.getJson(this.url),
         this.now(),

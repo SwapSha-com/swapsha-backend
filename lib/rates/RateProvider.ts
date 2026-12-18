@@ -1,3 +1,4 @@
+import fs from 'fs';
 import type { MinSwapSizeMultipliersConfig } from '../Config';
 import type Logger from '../Logger';
 import {
@@ -14,6 +15,7 @@ import {
   MarketRateFeed,
   type MarketRateStatus,
   marketRateDefaults,
+  readPauseFile,
 } from '../blake2b/MarketRate';
 import { parseSocks, torGetJson } from '../blake2b/TorHttp';
 import ArkClient from '../chain/ArkClient';
@@ -285,6 +287,8 @@ class RateProvider {
       }
     }
 
+    const pauseFile = config.pauseFile;
+
     this.marketRate = new MarketRateFeed(
       config,
       fetchPrice,
@@ -304,6 +308,7 @@ class RateProvider {
       },
       Date.now,
       (message) => this.logger.info(message),
+      () => readPauseFile(pauseFile, (path) => fs.readFileSync(path, 'utf8')),
     );
     setPriceGate(() => this.marketRate?.reason());
 
