@@ -41,7 +41,7 @@ import {
   verifyProviderCoins,
 } from './blake2b/ProviderCoins';
 import { setSeenFile } from './blake2b/PrunedHistory';
-import { setReplayForkHeight } from './blake2b/ReplayGuard';
+import { isReplayPair, setReplayForkHeight } from './blake2b/ReplayGuard';
 import { adoptRescues } from './blake2b/RescueRecords';
 import { RESTART_GRACE_MS } from './blake2b/RestartedSwaps';
 import { setSighashMode } from './blake2b/SighashMode';
@@ -427,7 +427,13 @@ class Boltz {
           const client = this.currencies.get(
             currencyConfig.symbol,
           )?.chainClient;
-          const otherSymbol = symbols.find((s) => s !== currencyConfig.symbol);
+          // Review finding L10: the other chain of the pair, not just any
+          // other symbol
+          const otherSymbol = symbols.find(
+            (s) =>
+              s !== currencyConfig.symbol &&
+              isReplayPair(currencyConfig.symbol, s),
+          );
           const other =
             otherSymbol === undefined
               ? undefined

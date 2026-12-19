@@ -260,7 +260,9 @@ export class CoinChecks {
       );
       // Kept, so the D18 check of a lockup that spends this coin finds the
       // proof one step back
-      rememberUnique(own.symbol, memo);
+      // In memory only (review finding L7): nothing a stranger asks about
+      // is written to the verdict file
+      rememberUnique(own.symbol, memo, { persist: false });
       return verdict === 'unique'
         ? { state: 'proven', reason }
         : { state: 'unproven', why: 'shared', reason };

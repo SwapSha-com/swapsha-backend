@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  flushVerdicts,
   resetUniqueCache,
   setVerdictFile,
   verifyProviderCoins,
@@ -133,6 +134,8 @@ describe('D26 wallet guard on a node without txindex (D38)', () => {
     await verifyProviderCoins(first.client, other(), FORK, {
       isBlake2b: false,
     });
+    // The file is written a moment later (review finding L7)
+    flushVerdicts();
     expect(JSON.parse(fs.readFileSync(file, 'utf8')).SHA256).toHaveProperty(
       'child',
     );

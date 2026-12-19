@@ -44,7 +44,11 @@ import {
   lockDeadline,
   storedReason,
 } from '../blake2b/LockupChecks';
-import { MIN_BLOCKS_LEFT_TO_LOCK, isReplayPair } from '../blake2b/ReplayGuard';
+import {
+  MIN_BLOCKS_LEFT_TO_LOCK,
+  checkLockupReplay,
+  isReplayPair,
+} from '../blake2b/ReplayGuard';
 import {
   RESTARTED_REASON,
   type WalletPayment,
@@ -1526,6 +1530,22 @@ class SwapNursery extends TypedEventEmitter<SwapNurseryEvents> {
     // D59: the check has run outside this lock (lockupChecksOutsideLock);
     // here its result is taken and only short reads follow.
     const subject = this.lockupCheckSubject(swap);
+    // Review finding L10 (Dec 18): a swap across the two chains without
+    // its checks is never locked for. lockupCheckSubject gives nothing when
+    // a chain client is missing; that must refuse, not skip.
+    if (
+      subject === undefined &&
+      swap.receivingData?.symbol !== undefined &&
+      isReplayPair(swap.receivingData.symbol, swap.sendingData.symbol)
+    ) {
+      const reason =
+        'PROVIDER_GUARD: the checks before the lockup could not run (no lockup or no chain client)';
+      this.logger.error(
+        `Refusing to lock for Chain Swap ${swap.id}: ${reason}`,
+      );
+      await this.lockupFailed(swap, reason);
+      return;
+    }
     if (subject !== undefined) {
       let check = this.lockupChecks.take(swap.id, subject.lockupId);
       if (check === undefined) {
@@ -1538,6 +1558,36 @@ class SwapNursery extends TypedEventEmitter<SwapNurseryEvents> {
       }
       if (check.refusal !== undefined) {
         await this.lockupFailed(swap, check.refusal);
+        return;
+      }
+
+      // Review finding L8 (Dec 18): the finished check may be minutes old.
+      // The two quick questions to the other chain are asked again here,
+      // inside the lock: has it got the lockup by now, would it take it.
+      try {
+        const again = await checkLockupReplay(
+          subject.lockupId,
+          await subject.receiving.getRawTransaction(subject.lockupId, {
+            vout: swap.receivingData.transactionVout,
+          }),
+          subject.sending,
+        );
+        if (again !== undefined) {
+          this.logger.error(
+            `Refusing to lock for Chain Swap ${swap.id}: ${again}`,
+          );
+          await this.lockupFailed(
+            swap,
+            storedReason(`REPLAY_FLAGGED: ${again}`),
+          );
+          return;
+        }
+      } catch (error) {
+        const reason = `REPLAY_FLAGGED: the other chain could not be asked again before the lockup: ${formatError(error)}`;
+        this.logger.error(
+          `Refusing to lock for Chain Swap ${swap.id}: ${reason}`,
+        );
+        await this.lockupFailed(swap, storedReason(reason));
         return;
       }
 

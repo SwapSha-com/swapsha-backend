@@ -68,7 +68,15 @@ export const verifyChainIdentity = async (
         `${symbol}: getdeploymentinfo failed: ${formatError(error)}`,
       );
     }
-    // Nodes too old for getdeploymentinfo cannot be on the BLAKE2b chain
+    // Nodes too old for getdeploymentinfo cannot be on the BLAKE2b chain.
+    // Review finding L9 (Dec 18): only "no such method" means that. Any
+    // other failure (a timeout, a node still starting) says nothing about
+    // which chain the node is on, and must not pass it as SHA-256.
+    if (!/method not found|-32601/i.test(formatError(error))) {
+      throw new ChainIdentityError(
+        `${symbol}: getdeploymentinfo failed, so the node's chain is not known: ${formatError(error)}`,
+      );
+    }
     info = {};
   }
   const deployment = info.blake2b ?? info.deployments?.blake2b;

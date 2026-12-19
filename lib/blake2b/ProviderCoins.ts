@@ -378,7 +378,11 @@ export const classifyCoin = async (
   }
 
   let result: Verdict;
-  const direct = directVerdict(tx, tip, forkHeight, options.isBlake2b);
+  const direct = await coinbaseAlsoThere(
+    directVerdict(tx, tip, forkHeight, options.isBlake2b),
+    tx,
+    options.other,
+  );
   if (direct !== undefined) {
     result = direct;
   } else {
@@ -564,7 +568,11 @@ export const classifyNearestFirst = async (
         continue;
       }
 
-      const direct = directVerdict(tx, tip, forkHeight, options.isBlake2b);
+      const direct = await coinbaseAlsoThere(
+        directVerdict(tx, tip, forkHeight, options.isBlake2b),
+        tx,
+        options.other,
+      );
       if (direct?.verdict === 'unique') return proven(node, direct);
       if (direct !== undefined) {
         // Confirmed before the fork: shared, and so is all behind it
@@ -801,6 +809,33 @@ const lockOutpoints = async (
 };
 
 /**
+ * Review finding L6 (Dec 18): "a coinbase after the fork is unique" takes
+ * for granted that the two chains' coinbases have different txids. Two
+ * empty-block coinbases at the same height with the same outputs would not.
+ * So a coinbase the other chain has too is shared. Where the other chain's
+ * node has no transaction index it cannot say that a transaction is absent,
+ * and the rule stands as before.
+ */
+const coinbaseAlsoThere = async (
+  verdict: Verdict | undefined,
+  tx: RawTransaction,
+  other: IChainClient | undefined,
+): Promise<Verdict | undefined> => {
+  if (verdict?.verdict !== 'unique' || other === undefined || !isCoinbase(tx)) {
+    return verdict;
+  }
+  try {
+    await other.getRawTransactionVerbose(tx.txid);
+  } catch {
+    return verdict;
+  }
+  return {
+    verdict: 'shared',
+    reason: `coinbase ${tx.txid} exists on the ${other.symbol} chain too`,
+  };
+};
+
+/**
  * 'unique' verdicts per chain, kept between checks. They do not change once
  * reached (a post-fork coinbase, a SIGHASH_UNIFIED signature, or a
  * conflicting spend already buried past the reorg depth), so each lockup only
@@ -833,12 +868,34 @@ export const setVerdictFile = (path: string | undefined) => {
   }
 };
 
-const saveVerdicts = () => {
+/**
+ * Review finding L7 (Dec 18): the store had no size limit, the public coin
+ * check (D78) could add to it, and every addition rewrote the whole file.
+ *
+ * - At most MAX_VERDICTS_PER_CHAIN verdicts are kept per chain; the oldest
+ *   go first. A dropped verdict only costs a walk the next time.
+ * - Verdicts that come from the public coin check are kept in memory only
+ *   (`passing`): they still let the lockup that follows pass at once, but
+ *   nothing a stranger asks for is written to disk.
+ * - The file is written at most once per VERDICT_SAVE_MS.
+ */
+export const MAX_VERDICTS_PER_CHAIN = 20_000;
+export const VERDICT_SAVE_MS = 2_000;
+
+const passing = new Map<string, Set<string>>();
+let saveTimer: NodeJS.Timeout | undefined;
+let flushesAtExit = false;
+
+const writeVerdicts = () => {
+  saveTimer = undefined;
   if (verdictFile === undefined) return;
   const out: Record<string, Record<string, string>> = {};
   for (const [symbol, known] of uniqueByChain) {
+    const skip = passing.get(symbol);
     out[symbol] = Object.fromEntries(
-      [...known].map(([txid, v]) => [txid, v.reason]),
+      [...known]
+        .filter(([txid]) => skip?.has(txid) !== true)
+        .map(([txid, v]) => [txid, v.reason]),
     );
   }
   const tmp = `${verdictFile}.tmp`;
@@ -846,27 +903,76 @@ const saveVerdicts = () => {
   fs.renameSync(tmp, verdictFile);
 };
 
+const saveVerdicts = () => {
+  if (verdictFile === undefined || saveTimer !== undefined) return;
+  if (!flushesAtExit) {
+    // What is waiting when the backend stops is still written
+    flushesAtExit = true;
+    process.once('exit', () => flushVerdicts());
+  }
+  saveTimer = setTimeout(writeVerdicts, VERDICT_SAVE_MS);
+  saveTimer.unref?.();
+};
+
+/** Writes what is waiting to be written, now (shutdown, tests) */
+export const flushVerdicts = () => {
+  if (saveTimer !== undefined) {
+    clearTimeout(saveTimer);
+    writeVerdicts();
+  }
+};
+
 export const seededMemo = (symbol: string) =>
   new Map<string, Verdict>(uniqueByChain.get(symbol) ?? []);
 
-export const rememberUnique = (symbol: string, memo: Map<string, Verdict>) => {
+/**
+ * Keeps the memo's unique verdicts. `persist: false` (the public coin
+ * check) keeps them in memory only.
+ */
+export const rememberUnique = (
+  symbol: string,
+  memo: Map<string, Verdict>,
+  { persist = true }: { persist?: boolean } = {},
+) => {
   let known = uniqueByChain.get(symbol);
   if (known === undefined) {
     known = new Map();
     uniqueByChain.set(symbol, known);
   }
+  let skip = passing.get(symbol);
   let added = false;
   for (const [txid, verdict] of memo) {
-    if (verdict.verdict === 'unique' && !known.has(txid)) {
+    if (verdict.verdict !== 'unique') continue;
+    if (!known.has(txid)) {
       known.set(txid, verdict);
+      if (persist) {
+        added = true;
+      } else {
+        skip ??= new Set();
+        passing.set(symbol, skip);
+        skip.add(txid);
+      }
+    } else if (persist && skip?.delete(txid) === true) {
+      // A swap's own check reached it too: worth keeping after all
       added = true;
     }
+  }
+  while (known.size > MAX_VERDICTS_PER_CHAIN) {
+    const oldest = known.keys().next().value as string;
+    known.delete(oldest);
+    skip?.delete(oldest);
+    added = true;
   }
   if (added) saveVerdicts();
 };
 
 /** Test hook: forget every remembered verdict. */
-export const resetUniqueCache = () => uniqueByChain.clear();
+export const resetUniqueCache = () => {
+  uniqueByChain.clear();
+  passing.clear();
+  if (saveTimer !== undefined) clearTimeout(saveTimer);
+  saveTimer = undefined;
+};
 
 export type Quarantined = { outpoint: string; amount: number; reason: string };
 

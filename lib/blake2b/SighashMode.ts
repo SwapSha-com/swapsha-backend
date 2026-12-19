@@ -19,6 +19,23 @@ export const setSighashMode = (symbol: string, mode: SighashMode): void => {
 export const sighashModeFor = (symbol: string): SighashMode =>
   modes.get(symbol) ?? 'legacy';
 
+/**
+ * The mode to sign with. Review finding L9 (Dec 18): the lookup above gives
+ * 'legacy' for a symbol it does not know, and a legacy signature on the
+ * BLAKE2b chain is one that can be replayed. Once SwapSha's currencies are
+ * configured, signing for a symbol that is not among them is refused.
+ * (With nothing configured, as in upstream's own tests, legacy stands.)
+ */
+export const signingModeFor = (symbol: string): SighashMode => {
+  const mode = modes.get(symbol);
+  if (mode === undefined && modes.size > 0) {
+    throw new Error(
+      `${symbol}: no signature hash mode is configured for this currency; not signing`,
+    );
+  }
+  return mode ?? 'legacy';
+};
+
 export const isBlake2bCurrency = (symbol: string): boolean =>
   sighashModeFor(symbol) === 'unified';
 

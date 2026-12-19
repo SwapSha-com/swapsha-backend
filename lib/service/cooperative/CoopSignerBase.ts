@@ -15,7 +15,7 @@ import type Logger from '../../Logger';
 import type { ConstructedTransaction } from '../../TxView';
 import { TxView } from '../../TxView';
 import { getHexBuffer } from '../../Utils';
-import { sighashModeFor } from '../../blake2b/SighashMode';
+import { signingModeFor } from '../../blake2b/SighashMode';
 import type { IChainClient } from '../../chain/ChainClient';
 import { SwapType, swapTypeToPrettyString } from '../../consts/Enums';
 import TypedEventEmitter from '../../consts/TypedEventEmitter';
@@ -190,7 +190,7 @@ abstract class CoopSignerBase<
         {
           finalScriptWitness: cooperativeWitness(
             witness,
-            sighashModeFor(chainCurrency.symbol),
+            signingModeFor(chainCurrency.symbol),
           ),
         },
         true,
