@@ -42,6 +42,8 @@ import {
   checkLockupOutsideLock,
   guardProviderCoins,
   lockDeadline,
+  lockupConfirmationCount,
+  lockupConfirmationsNeeded,
   storedReason,
 } from '../blake2b/LockupChecks';
 import {
@@ -1589,6 +1591,24 @@ class SwapNursery extends TypedEventEmitter<SwapNurseryEvents> {
         );
         await this.lockupFailed(swap, storedReason(reason));
         return;
+      }
+
+      // Review finding M4, the part left open (Dec 19): the confirmations
+      // were waited for outside the lock; a reorg since would show here
+      const needed = lockupConfirmationsNeeded(subject.receiving.symbol);
+      if (needed > 1) {
+        const have = await lockupConfirmationCount(
+          subject.receiving,
+          subject.lockupId,
+        );
+        if (have < needed) {
+          const reason = `LOCKUP_UNCONFIRMED: ${subject.receiving.symbol} lockup ${subject.lockupId} has ${have} of the ${needed} confirmations needed right before the lockup`;
+          this.logger.error(
+            `Refusing to lock for Chain Swap ${swap.id}: ${reason}`,
+          );
+          await this.lockupFailed(swap, storedReason(reason));
+          return;
+        }
       }
 
       // SwapSha D26 at lockup time, right before the wallet picks coins.

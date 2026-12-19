@@ -277,6 +277,78 @@ export const guardProviderCoins = async (
   }
 };
 
+/**
+ * Review finding M4, the part left open (Mike, Dec 19): SwapSha locks its
+ * own coins only once the user's lockup has this many confirmations. The
+ * BLAKE2b chain has little hashrate, so a block there is easier to replace
+ * than one on the SHA-256 chain; a lockup that a reorg takes away after the
+ * user has claimed is SwapSha's loss. The same counts as the swap page
+ * holds for SwapSha's lockups (lockupConfirmations in the web app).
+ */
+export const BLAKE2B_LOCKUP_CONFIRMATIONS = 2;
+export const lockupConfirmationsNeeded = (symbol: string): number =>
+  isBlake2bCurrency(symbol) ? BLAKE2B_LOCKUP_CONFIRMATIONS : 1;
+
+/** How often the lockup's confirmations are read while waiting for them */
+export const CONFIRMATION_POLL_MS = 30_000;
+
+/** Confirmations of a transaction by its own node; 0 when it cannot say */
+export const lockupConfirmationCount = async (
+  chain: IChainClient,
+  transactionId: string,
+): Promise<number> => {
+  try {
+    const tx = await chain.getRawTransactionVerbose(transactionId);
+    return tx.confirmations ?? 0;
+  } catch {
+    return 0;
+  }
+};
+
+/**
+ * Waits until the lockup has the confirmations its chain asks for. Gives a
+ * refusal when the swap can no longer be locked in time first (the same
+ * window as the checks, patch 0068), and nothing when they are there.
+ */
+export const waitForLockupConfirmations = async (options: {
+  logger: Pick<Logger, 'info'>;
+  swapId: string;
+  lockupId: string;
+  receiving: IChainClient;
+  stop: () => string | undefined;
+  pollMs?: number;
+}): Promise<string | undefined> => {
+  const { logger, swapId, lockupId, receiving } = options;
+  const needed = lockupConfirmationsNeeded(receiving.symbol);
+  if (needed <= 1) return undefined;
+
+  let said = false;
+  for (;;) {
+    const have = await lockupConfirmationCount(receiving, lockupId);
+    if (have >= needed) {
+      if (said) {
+        logger.info(
+          `${receiving.symbol} lockup ${lockupId} of Chain Swap ${swapId} has ${have} confirmations; going on`,
+        );
+      }
+      return undefined;
+    }
+    const closed = options.stop();
+    if (closed !== undefined) {
+      return `LOCKUP_UNCONFIRMED: ${receiving.symbol} lockup ${lockupId} has ${have} of the ${needed} confirmations needed, and ${closed}`;
+    }
+    if (!said) {
+      said = true;
+      logger.info(
+        `Waiting for ${needed} confirmations of ${receiving.symbol} lockup ${lockupId} of Chain Swap ${swapId} before locking (it has ${have})`,
+      );
+    }
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, options.pollMs ?? CONFIRMATION_POLL_MS);
+    });
+  }
+};
+
 export type OutsideCheck = {
   logger: Logger;
   swapId: string;
@@ -411,6 +483,21 @@ export const checkLockupOutsideLock = async ({
       }
     } finally {
       guardTurn.end();
+    }
+
+    // The checks above often take longer than a block; what is still
+    // missing of the lockup's confirmations is waited for here
+    const unconfirmed = await waitForLockupConfirmations({
+      logger,
+      swapId,
+      lockupId,
+      receiving,
+      stop: lockWindow.stop,
+      pollMs: windowPollMs,
+    });
+    if (unconfirmed !== undefined) {
+      logger.error(`Refusing to lock for Chain Swap ${swapId}: ${unconfirmed}`);
+      return { lockupId, refusal: storedReason(unconfirmed) };
     }
 
     return { lockupId };
