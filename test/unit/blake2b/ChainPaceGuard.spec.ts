@@ -125,6 +125,18 @@ describe('pace guard (H1)', () => {
     );
   });
 
+  // Follow-up review N3 (Dec 19)
+  test('a tip stamped into the future is refused, though the pace looks usual', () => {
+    const [tip, earlier] = tipAnd(10, -11);
+    expect(paceReason('BTC', tip, earlier, PACE_GUARD_BLOCKS, NOW)).toEqual(
+      "the newest BTC block is stamped 11 minutes ahead of this server's clock (limit 10)",
+    );
+    const [near, before] = tipAnd(10, -10);
+    expect(
+      paceReason('BTC', near, before, PACE_GUARD_BLOCKS, NOW),
+    ).toBeUndefined();
+  });
+
   test('a chain without the guard is not judged', () => {
     resetPaceBounds();
     const [tip, earlier] = tipAnd(1);

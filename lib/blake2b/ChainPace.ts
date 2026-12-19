@@ -169,6 +169,9 @@ export const PACE_GUARD_BLOCKS = 12;
  * under once in a hundred times, so a refusal here means the pace is being
  * moved. Only for chains that set maxTipAgeMinutes, like the stall guard.
  */
+/** How far ahead of the clock the newest block's time may be */
+export const MAX_TIP_AHEAD_MINUTES = 10;
+
 export const paceReason = (
   symbol: string,
   tipTimeSeconds: number,
@@ -180,6 +183,13 @@ export const paceReason = (
   if (pace?.maxTipAgeMinutes === undefined) return undefined;
 
   const ageMinutes = (nowSeconds - tipTimeSeconds) / 60;
+  // Follow-up review N3 (Dec 19): block times are the miners' to choose, up
+  // to two hours ahead of the clock. Blocks stamped into the future can make
+  // a burst of fast blocks look like the usual pace, so a newest block from
+  // the future is a reason by itself.
+  if (-ageMinutes > MAX_TIP_AHEAD_MINUTES) {
+    return `the newest ${symbol} block is stamped ${Math.floor(-ageMinutes)} minutes ahead of this server's clock (limit ${MAX_TIP_AHEAD_MINUTES})`;
+  }
   if (ageMinutes > pace.maxTipAgeMinutes) {
     return `the newest ${symbol} block is ${Math.floor(ageMinutes)} minutes old (limit ${pace.maxTipAgeMinutes})`;
   }

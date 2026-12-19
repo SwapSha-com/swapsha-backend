@@ -147,45 +147,104 @@ describe('L9: nothing falls back to a legacy signature', () => {
 
 describe('L6: a coinbase the other chain has too is not unique', () => {
   const TIP = 300;
+  const HEIGHT = 250;
   const own = {
     symbol: 'SHA256',
     getRawTransactionVerbose: async (txid: string) => ({
       txid,
       hex: '00',
-      confirmations: TIP - 250 + 1,
+      confirmations: TIP - HEIGHT + 1,
       vin: [{ coinbase: '03' }],
     }),
   } as unknown as IChainClient;
-  const otherWith = (has: boolean) =>
-    ({
+
+  type Answer = { tx?: string; block?: string | string[] };
+  const NO_INDEX =
+    'No such mempool transaction. Use -txindex or provide a block hash to enable blockchain transaction queries';
+  const otherThat = (answer: Answer) => {
+    const asked: number[] = [];
+    const client = {
       symbol: 'BTC',
       getRawTransactionVerbose: async () => {
-        if (!has) throw new Error('No such mempool or blockchain transaction');
-        return { txid: 'cb' };
+        if (answer.tx === 'found') return { txid: 'cb' };
+        throw new Error(answer.tx);
       },
-    }) as unknown as IChainClient;
+      getBlockhash: async (height: number) => {
+        asked.push(height);
+        if (answer.block === 'too high') {
+          throw new Error('Block height out of range');
+        }
+        return 'hash';
+      },
+      getBlock: async () => {
+        if (typeof answer.block === 'string') throw new Error(answer.block);
+        return { tx: answer.block };
+      },
+    } as unknown as IChainClient;
+    return { client, asked };
+  };
+
+  const verdictWith = (answer: Answer) => {
+    const other = otherThat(answer);
+    return {
+      asked: other.asked,
+      verdict: classifyNearestFirst(own, 200, TIP, 'cb', {
+        isBlake2b: false,
+        other: other.client,
+        budget: new WalkBudget(),
+      }),
+    };
+  };
 
   beforeEach(() => {
     resetUniqueCache();
     resetKnownTransactions();
   });
 
-  test('absent from the other chain: unique, as before', async () => {
+  test('the other node says it does not exist: unique, as before', async () => {
     await expect(
-      classifyNearestFirst(own, 200, TIP, 'cb', {
-        isBlake2b: false,
-        other: otherWith(false),
-        budget: new WalkBudget(),
-      }),
+      verdictWith({ tx: 'No such mempool or blockchain transaction' }).verdict,
     ).resolves.toMatchObject({ verdict: 'unique' });
   });
 
-  test('present on the other chain: shared', async () => {
-    const verdict = await classifyNearestFirst(own, 200, TIP, 'cb', {
-      isBlake2b: false,
-      other: otherWith(true),
-      budget: new WalkBudget(),
+  test('the other node has it: shared', async () => {
+    await expect(verdictWith({ tx: 'found' }).verdict).resolves.toMatchObject({
+      verdict: 'shared',
     });
-    expect(verdict.verdict).toEqual('shared');
+  });
+
+  // Follow-up review N2 (Dec 19): only an answer counts as "not there"
+  test('the other node could not be asked: not proven', async () => {
+    await expect(
+      verdictWith({ tx: 'connect ETIMEDOUT' }).verdict,
+    ).rejects.toThrow(
+      'whether coinbase cb exists on the BTC chain too could not be asked (connect ETIMEDOUT)',
+    );
+  });
+
+  test('without a transaction index, the block at its height is asked for', async () => {
+    const same = verdictWith({ tx: NO_INDEX, block: ['cb', 'x'] });
+    await expect(same.verdict).resolves.toMatchObject({ verdict: 'shared' });
+    expect(same.asked).toEqual([HEIGHT]);
+
+    await expect(
+      verdictWith({ tx: NO_INDEX, block: ['another', 'cb'] }).verdict,
+    ).resolves.toMatchObject({ verdict: 'unique' });
+  });
+
+  test('a chain not yet that high, or a pruned block: the rule as before', async () => {
+    await expect(
+      verdictWith({ tx: NO_INDEX, block: 'too high' }).verdict,
+    ).resolves.toMatchObject({ verdict: 'unique' });
+    await expect(
+      verdictWith({ tx: NO_INDEX, block: 'Block not available (pruned data)' })
+        .verdict,
+    ).resolves.toMatchObject({ verdict: 'unique' });
+  });
+
+  test('a block that could not be read: not proven', async () => {
+    await expect(
+      verdictWith({ tx: NO_INDEX, block: 'Work queue depth exceeded' }).verdict,
+    ).rejects.toThrow('could not be asked (Work queue depth exceeded)');
   });
 });

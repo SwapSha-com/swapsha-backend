@@ -136,6 +136,12 @@ const isCoinbase = (tx: RawTransaction) =>
 // RpcClient rejects a null result with this string; gettxout answers null
 // for "no such unspent output".
 const NO_RESULT_RPC = 'no result in RPC response';
+
+/** The height of a confirmed transaction's block, from its confirmations */
+const heightOf = (tx: RawTransaction, tip: number): number | undefined =>
+  tx.confirmations !== undefined && tx.confirmations > 0
+    ? tip - tx.confirmations + 1
+    : undefined;
 const NOT_FOUND = /No such mempool or blockchain transaction/i;
 
 const errorText = (error: unknown) =>
@@ -382,6 +388,7 @@ export const classifyCoin = async (
     directVerdict(tx, tip, forkHeight, options.isBlake2b),
     tx,
     options.other,
+    heightOf(tx, tip),
   );
   if (direct !== undefined) {
     result = direct;
@@ -568,11 +575,21 @@ export const classifyNearestFirst = async (
         continue;
       }
 
-      const direct = await coinbaseAlsoThere(
-        directVerdict(tx, tip, forkHeight, options.isBlake2b),
-        tx,
-        options.other,
-      );
+      let direct: Verdict | undefined;
+      try {
+        direct = await coinbaseAlsoThere(
+          directVerdict(tx, tip, forkHeight, options.isBlake2b),
+          tx,
+          options.other,
+          heightOf(tx, tip),
+        );
+      } catch (error) {
+        if (!(error instanceof UnprovableError)) throw error;
+        // N2: the other chain could not be asked about this coinbase. The
+        // other branches may still prove the coin.
+        unprovable ??= error;
+        continue;
+      }
       if (direct?.verdict === 'unique') return proven(node, direct);
       if (direct !== undefined) {
         // Confirmed before the fork: shared, and so is all behind it
@@ -812,27 +829,63 @@ const lockOutpoints = async (
  * Review finding L6 (Dec 18): "a coinbase after the fork is unique" takes
  * for granted that the two chains' coinbases have different txids. Two
  * empty-block coinbases at the same height with the same outputs would not.
- * So a coinbase the other chain has too is shared. Where the other chain's
- * node has no transaction index it cannot say that a transaction is absent,
- * and the rule stands as before.
+ * So a coinbase the other chain has too is shared.
+ *
+ * Follow-up review N2 (Dec 19): only an answer counts as "not there".
+ * - The other node finds the transaction: shared.
+ * - It says the transaction does not exist: unique.
+ * - It has no transaction index and so cannot say: its block at the
+ *   coinbase's height is asked for (a coinbase carries its height, so it can
+ *   only be in that block). The same coinbase there: shared. Another one,
+ *   or a chain not yet that high: unique. A block the node has pruned
+ *   leaves the rule as it was before L6 (open, see REVIEW.md).
+ * - Anything else (a timeout, a node restarting): the coin is not proven.
  */
+const TX_ABSENT =
+  /No such mempool or blockchain transaction|No such transaction|Transaction not found/i;
+const TX_NO_INDEX = /No such mempool transaction|Use -txindex/i;
+const HEIGHT_ABSENT = /Block height out of range/i;
+const BLOCK_PRUNED = /pruned data|Block not available|Block not found on disk/i;
+
 const coinbaseAlsoThere = async (
   verdict: Verdict | undefined,
   tx: RawTransaction,
   other: IChainClient | undefined,
+  height?: number,
 ): Promise<Verdict | undefined> => {
   if (verdict?.verdict !== 'unique' || other === undefined || !isCoinbase(tx)) {
     return verdict;
   }
-  try {
-    await other.getRawTransactionVerbose(tx.txid);
-  } catch {
-    return verdict;
-  }
-  return {
+  const shared: Verdict = {
     verdict: 'shared',
     reason: `coinbase ${tx.txid} exists on the ${other.symbol} chain too`,
   };
+  const notAsked = (error: unknown) =>
+    new UnprovableError(
+      `whether coinbase ${tx.txid} exists on the ${other.symbol} chain too could not be asked (${errorText(error)})`,
+    );
+
+  try {
+    await other.getRawTransactionVerbose(tx.txid);
+    return shared;
+  } catch (error) {
+    const text = errorText(error);
+    if (TX_NO_INDEX.test(text)) {
+      if (height === undefined) return verdict;
+      try {
+        const block = await other.getBlock(await other.getBlockhash(height));
+        return block.tx[0] === tx.txid ? shared : verdict;
+      } catch (blockError) {
+        const blockText = errorText(blockError);
+        if (HEIGHT_ABSENT.test(blockText) || BLOCK_PRUNED.test(blockText)) {
+          return verdict;
+        }
+        throw notAsked(blockError);
+      }
+    }
+    if (TX_ABSENT.test(text) || text === NO_RESULT_RPC) return verdict;
+    throw notAsked(error);
+  }
 };
 
 /**
