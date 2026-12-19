@@ -287,6 +287,10 @@ describe('checks outside the chain swap lock (D59)', () => {
       getRawTransaction: jest.fn(async () => {
         throw new Error('No such mempool or blockchain transaction');
       }),
+      // Asked about a coinbase of the lockup's chain (L6, N2): not there
+      getRawTransactionVerbose: jest.fn(async () => {
+        throw new Error('No such mempool or blockchain transaction');
+      }),
       testMempoolAccept: jest.fn(async () => [
         {
           txid: 'id',
