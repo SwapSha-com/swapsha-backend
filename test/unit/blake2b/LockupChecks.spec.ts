@@ -42,7 +42,7 @@ const fakeLogger = () => {
 };
 
 describe('WalkTurns (D59)', () => {
-  test('one history walk at a time (Mike, Dec 11)', () => {
+  test('one history walk at a time (the operator, Dec 11)', () => {
     expect(WALKS_AT_ONCE).toEqual(1);
   });
 

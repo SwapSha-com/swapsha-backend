@@ -7,7 +7,7 @@ import {
 } from '../../../lib/blake2b/MarketRate';
 
 // D69, D70, D72, D74: the rate follows xbt.live's price. The answers below
-// are the ones Mike read from /api/widget on Dec 13, 2026
+// are the ones the operator read from /api/widget on Dec 13, 2026
 const start = 1_797_139_201_319;
 
 const widget = (overrides: Record<string, unknown> = {}, now = start) => ({
@@ -155,7 +155,7 @@ describe('MarketRateFeed', () => {
     return { feed, clock, rates, lines, asked, good, bad, advance };
   };
 
-  test('uses the numbers Mike set unless the config says otherwise', () => {
+  test('uses the numbers the operator set unless the config says otherwise', () => {
     const { feed } = setup();
     expect(feed.url).toEqual(XBT_LIVE_URL);
     expect(feed.intervalMs).toEqual(30_000);

@@ -7,8 +7,8 @@ import {
 import { setSighashMode } from '../../../lib/blake2b/SighashMode';
 import type { IChainClient } from '../../../lib/chain/ChainClient';
 
-// Review finding M4, the part left open (Mike, Dec 19): two confirmations
-// of a user's BLAKE2b lockup before SwapSha locks
+// Review finding M4, the part left open (the operator, Dec 19): two
+// confirmations of a user's BLAKE2b lockup before SwapSha locks
 
 describe('confirmations of the user lockup before SwapSha locks', () => {
   beforeAll(() => {

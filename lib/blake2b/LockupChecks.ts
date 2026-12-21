@@ -44,7 +44,7 @@ import { watchWalk } from './WalkProgress';
  *   the lockup is refused and the user refunds.
  */
 
-/** History walks that may run at once across swaps (Mike, Dec 11) */
+/** History walks that may run at once across swaps (the operator, Dec 11) */
 export const WALKS_AT_ONCE = 1;
 /** How often a waiting check asks whether it must stop */
 export const TURN_POLL_MS = 1_000;
@@ -280,12 +280,12 @@ export const guardProviderCoins = async (
 };
 
 /**
- * Review finding M4, the part left open (Mike, Dec 19): SwapSha locks its
- * own coins only once the user's lockup has this many confirmations. The
+ * Review finding M4, the part left open (the operator, Dec 19): SwapSha locks
+ * its own coins only once the user's lockup has this many confirmations. The
  * BLAKE2b chain has little hashrate, so a block there is easier to replace
  * than one on the SHA-256 chain; a lockup that a reorg takes away after the
- * user has claimed is SwapSha's loss. The same counts as the swap page
- * holds for SwapSha's lockups (lockupConfirmations in the web app).
+ * user has claimed is SwapSha's loss. The same counts as the swap page holds
+ * for SwapSha's lockups (lockupConfirmations in the web app).
  */
 export const BLAKE2B_LOCKUP_CONFIRMATIONS = 2;
 export const lockupConfirmationsNeeded = (symbol: string): number =>

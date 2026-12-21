@@ -94,8 +94,8 @@ class VersionCheck {
     },
     [LndClient.serviceName]: {
       minimal: '0.19.0',
-      // SwapSha: Lightning Fork 0.21.8-beta-blake2b.24.6 on Mike's Start9
-      // (0.21.6-beta-blake2b.23 at D16, D23)
+      // SwapSha: Lightning Fork 0.21.8-beta-blake2b.24.6 on the operator's
+      // Start9 (0.21.6-beta-blake2b.23 at D16, D23)
       maximal: '0.21.8',
     },
   };

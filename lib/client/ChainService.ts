@@ -15,9 +15,10 @@ import { NodeUnreachable, type Rpc, RpcError } from './NodeRpc';
  *   GET  /{chain}/fee-estimates               sat/vB by target
  *   POST /{chain}/tx                          broadcast, the body is the hex
  *
- * Mike's choice (Dec 12, D67): a node that is not in sync answers nothing
- * that reads the chain (503), so the page stops and waits. Broadcasting is
- * not held back: sending a transaction asks nobody to trust anything.
+ * The operator's choice (Dec 12, D67): a node that is not in sync answers
+ * nothing that reads the chain (503), so the page stops and waits.
+ * Broadcasting is not held back: sending a transaction asks nobody to trust
+ * anything.
  *
  * The SHA-256 node is pruned and has no transaction index, so it cannot
  * look a transaction up by its ID. What it can always say is whether a named
