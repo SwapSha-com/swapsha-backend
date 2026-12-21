@@ -1,7 +1,25 @@
 # Security Policy
 
+SwapSha is a fork of the Boltz backend. The Boltz developers do not maintain
+this code: do not send them reports about SwapSha.
+
 ## Reporting vulnerabilities
 
-To report vulnerabilities in Boltz software email [me@michael1011.at](mailto:me@michael1011.at).
+Report anything that could lose coins in private, before any public issue or
+pull request:
 
-Sensitive information should be encrypted with [this PGP key](https://gist.githubusercontent.com/michael1011/08ba45ffb269488a5cdef22514dcba49/raw/a7784206bd3214cd07a087d2d83eff5f294ee999/michael1011.pgp) (fingerprint `C264 0F63 0570 F5ED EDE0  2DE6 84D2 49BA 7168 5D46`).
+- with the "Report a vulnerability" button on this repository's Security tab,
+  where GitHub offers it, or
+- by e-mail to <finchly6819@swapsha.com>.
+
+A first e-mail needs no details. Say that you have a finding and ask for an
+encrypted channel; one will be agreed before anything sensitive is sent.
+
+Please do not open a public issue or a public pull request for a vulnerability.
+A diff shows where the hole is.
+
+## What is already known
+
+The findings of past reviews and their state are listed in
+[REVIEW.md](https://github.com/SwapSha-com/swapsha-startos/blob/main/REVIEW.md)
+of the package repository. SwapSha is test software and has not been audited.
