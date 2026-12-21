@@ -11,9 +11,11 @@ import {
   WalkBudget,
   type WalkLimits,
   WalkStopped,
+  describeUndoLookups,
   fetchTransaction,
   isNotHere,
   rememberTransaction,
+  undoLookupCounts,
 } from './PrunedHistory';
 import { getReplayForkHeight } from './ReplayGuard';
 import { isBlake2bCurrency } from './SighashMode';
@@ -174,6 +176,7 @@ export class CoinChecks {
     while ((entry = this.waiting.shift()) !== undefined) {
       this.running = entry;
       const started = this.now();
+      const undoBefore = undoLookupCounts();
       let state: CoinCheckState;
       try {
         state = await entry.run();
@@ -186,7 +189,7 @@ export class CoinChecks {
       }
       entry.done = { at: this.now(), state };
       this.logger.info(
-        `D78: a coin check ended ${state.state === 'proven' ? 'proven' : `unproven (${state.state === 'unproven' ? state.why : ''})`} after ${entry.transactions} transaction(s) in ${Math.round((this.now() - started) / 1000)}s`,
+        `D78: a coin check ended ${state.state === 'proven' ? 'proven' : `unproven (${state.state === 'unproven' ? state.why : ''})`} after ${entry.transactions} transaction(s) in ${Math.round((this.now() - started) / 1000)}s (${describeUndoLookups(undoBefore)})`,
       );
     }
     this.running = undefined;

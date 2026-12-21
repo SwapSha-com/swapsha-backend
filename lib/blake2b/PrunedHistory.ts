@@ -460,36 +460,133 @@ const unspentHeight = async (
   }
 };
 
-type UndoBlock = {
-  tx: { txid: string; vin: { prevout?: { height: number } }[] }[];
+/** A transaction as the node gives it with undo data (the prevout of each input) */
+type UndoTx = { txid?: string; vin?: { prevout?: { height?: number } }[] };
+
+/** By input: the height its coin was created at, where the node said */
+type InputHeights = (number | undefined)[];
+
+const heightsOf = (tx: UndoTx): InputHeights =>
+  (tx.vin ?? []).map((input) =>
+    typeof input.prevout?.height === 'number'
+      ? input.prevout.height
+      : undefined,
+  );
+
+/**
+ * What has been learnt of a block's undo data: per transaction, the heights
+ * its inputs were created at. Heights only: the node's answer itself is not
+ * kept (see prevoutHeight).
+ */
+type UndoHeights = { whole: boolean; txs: Map<string, InputHeights> };
+
+const undoCache = new Map<string, UndoHeights>();
+const UNDO_CACHE_MAX = 32;
+
+/** After this many times in a row, a chain is no longer asked by transaction */
+const TX_UNDO_MISSES_MAX = 3;
+const txUndoMisses = new Map<string, number>();
+
+const undoLookups = { byTransaction: 0, byBlock: 0 };
+
+/** How often undo data was read by one transaction and by a whole block */
+export const undoLookupCounts = () => ({ ...undoLookups });
+
+/** What a check adds to its closing log line about its undo lookups */
+export const describeUndoLookups = (
+  before: ReturnType<typeof undoLookupCounts>,
+): string => {
+  const now = undoLookupCounts();
+  return `undo data read ${now.byTransaction - before.byTransaction} time(s) by transaction, ${now.byBlock - before.byBlock} by whole block`;
 };
 
-const undoCache = new Map<string, UndoBlock>();
-const UNDO_CACHE_MAX = 8;
+export const resetUndoLookups = () => {
+  undoCache.clear();
+  txUndoMisses.clear();
+  undoLookups.byTransaction = 0;
+  undoLookups.byBlock = 0;
+};
 
-/** Height input `input` of `childTxid` spends from, from the block's undo data. */
-const prevoutHeight = async (
+/**
+ * Height input `input` of `childTxid` spends from, from the undo data of the
+ * child's block.
+ *
+ * Dec 20: asked for the one transaction first (`getrawtransaction <txid> 2
+ * <blockhash>`, which carries each input's prevout), not for the whole block.
+ * Until then every step of a history walk read its child's whole block with
+ * all prevouts (`getblock <hash> 3`): for a full block that is tens of
+ * megabytes of JSON, made by the node and parsed here, and the last eight
+ * were kept. On Dec 20 a walk of 200 transactions in 150 s did that about
+ * 200 times: the server stalled, a StartOS health check timed out twice and
+ * this process's own timers ran five seconds late.
+ *
+ * The whole block is still asked for where the node does not answer by
+ * transaction (an older node, or a proxy that does not pass verbosity 2 on).
+ * Only the heights are kept from it.
+ */
+export const prevoutHeight = async (
   client: IChainClient,
   child: { txid: string; blockhash?: string; input: number },
 ): Promise<number | undefined> => {
   if (child.blockhash === undefined) return undefined;
   const rpc = rpcOf(client);
   if (rpc === undefined) return undefined;
+
   let block = undoCache.get(child.blockhash);
+  const kept = block?.txs.get(child.txid);
+  if (kept !== undefined) return kept[child.input];
+  if (block?.whole === true) return undefined;
+
   if (block === undefined) {
-    try {
-      block = await rpc<UndoBlock>('getblock', [child.blockhash, 3]);
-    } catch {
-      // Undo data is pruned with the block, and a proxy-fetched block has none
-      return undefined;
-    }
+    block = { whole: false, txs: new Map() };
     if (undoCache.size >= UNDO_CACHE_MAX) {
       undoCache.delete(undoCache.keys().next().value!);
     }
     undoCache.set(child.blockhash, block);
   }
-  return block.tx.find((t) => t.txid === child.txid)?.vin[child.input]?.prevout
-    ?.height;
+
+  const askByTransaction =
+    (txUndoMisses.get(client.symbol) ?? 0) < TX_UNDO_MISSES_MAX;
+  if (askByTransaction) {
+    try {
+      undoLookups.byTransaction += 1;
+      const heights = heightsOf(
+        await rpc<UndoTx>('getrawtransaction', [
+          child.txid,
+          2,
+          child.blockhash,
+        ]),
+      );
+      if (heights[child.input] !== undefined) {
+        block.txs.set(child.txid, heights);
+        txUndoMisses.set(client.symbol, 0);
+        return heights[child.input];
+      }
+    } catch {
+      // The whole block is asked for below, as before Dec 20
+    }
+  }
+
+  let whole: { tx?: UndoTx[] };
+  try {
+    undoLookups.byBlock += 1;
+    whole = await rpc<{ tx?: UndoTx[] }>('getblock', [child.blockhash, 3]);
+  } catch {
+    // Undo data is pruned with the block, and a proxy-fetched block has none
+    return undefined;
+  }
+  block.whole = true;
+  for (const tx of whole.tx ?? []) {
+    if (tx.txid !== undefined) block.txs.set(tx.txid, heightsOf(tx));
+  }
+
+  const found = block.txs.get(child.txid)?.[child.input];
+  if (found !== undefined && askByTransaction) {
+    // The block had what the one transaction did not give: after a few of
+    // these in a row, this chain's node is asked by block only
+    txUndoMisses.set(client.symbol, (txUndoMisses.get(client.symbol) ?? 0) + 1);
+  }
+  return found;
 };
 
 /** A wallet transaction, in the shape getrawtransaction would give. */

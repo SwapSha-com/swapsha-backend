@@ -7,6 +7,8 @@ import {
   WalkBudget,
   type WalkStop,
   WalkStopped,
+  describeUndoLookups,
+  undoLookupCounts,
 } from './PrunedHistory';
 import {
   MIN_BLOCKS_LEFT_TO_LOCK,
@@ -436,6 +438,7 @@ export const checkLockupOutsideLock = async ({
     let replay: string | undefined;
     let proof: string | undefined;
     let outcome = 'stopped by an error';
+    const undoBefore = undoLookupCounts();
     try {
       replay = await checkLockupReplay(
         lockupId,
@@ -457,7 +460,7 @@ export const checkLockupOutsideLock = async ({
       d18Turn.end();
       const { visits, elapsedMs } = progress.stop();
       logger.info(
-        `D18 check of Chain Swap ${swapId} ${outcome} after ${visits} transaction(s) in ${Math.round(elapsedMs / 1000)}s (D63: used ${budget.describe()})${proof === undefined ? '' : `: ${proof}`}`,
+        `D18 check of Chain Swap ${swapId} ${outcome} after ${visits} transaction(s) in ${Math.round(elapsedMs / 1000)}s (D63: used ${budget.describe()}; ${describeUndoLookups(undoBefore)})${proof === undefined ? '' : `: ${proof}`}`,
       );
     }
     if (replay !== undefined) {
