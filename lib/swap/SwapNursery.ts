@@ -1600,6 +1600,7 @@ class SwapNursery extends TypedEventEmitter<SwapNurseryEvents> {
         const have = await lockupConfirmationCount(
           subject.receiving,
           subject.lockupId,
+          swap.receivingData.transactionVout,
         );
         if (have < needed) {
           const reason = `LOCKUP_UNCONFIRMED: ${subject.receiving.symbol} lockup ${subject.lockupId} has ${have} of the ${needed} confirmations needed right before the lockup`;

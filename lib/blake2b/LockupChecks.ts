@@ -1,5 +1,6 @@
 import type Logger from '../Logger';
 import { formatError } from '../Utils';
+import type ChainClient from '../chain/ChainClient';
 import type { IChainClient } from '../chain/ChainClient';
 import { quarantineSharedCoins } from './ProviderCoins';
 import {
@@ -284,21 +285,52 @@ export const guardProviderCoins = async (
  * its own coins only once the user's lockup has this many confirmations. The
  * BLAKE2b chain has little hashrate, so a block there is easier to replace
  * than one on the SHA-256 chain; a lockup that a reorg takes away after the
- * user has claimed is SwapSha's loss. The same counts as the swap page holds
- * for SwapSha's lockups (lockupConfirmations in the web app).
+ * user has claimed is SwapSha's loss.
+ *
+ * The second reviewer's finding H (Dec 21): one confirmation on the SHA-256
+ * chain was still final, so a reorg of that one block and a double spend of
+ * the lockup's input let the user claim SwapSha's coins and keep the
+ * payment. The operator's choice (Dec 22): two confirmations on both chains.
  */
 export const BLAKE2B_LOCKUP_CONFIRMATIONS = 2;
+export const SHA256_LOCKUP_CONFIRMATIONS = 2;
 export const lockupConfirmationsNeeded = (symbol: string): number =>
-  isBlake2bCurrency(symbol) ? BLAKE2B_LOCKUP_CONFIRMATIONS : 1;
+  isBlake2bCurrency(symbol)
+    ? BLAKE2B_LOCKUP_CONFIRMATIONS
+    : SHA256_LOCKUP_CONFIRMATIONS;
 
 /** How often the lockup's confirmations are read while waiting for them */
 export const CONFIRMATION_POLL_MS = 30_000;
 
-/** Confirmations of a transaction by its own node; 0 when it cannot say */
+/**
+ * Confirmations of a transaction by its own node; 0 when it cannot say.
+ *
+ * With the lockup's output known, the node is asked for that unspent output
+ * first (gettxout): the pruned SHA-256 node keeps no transaction index, and
+ * the output stays unspent while SwapSha waits to lock. Then the
+ * transaction itself, as before.
+ */
 export const lockupConfirmationCount = async (
   chain: IChainClient,
   transactionId: string,
+  vout?: number | null,
 ): Promise<number> => {
+  const rpc = (chain as { rpc?: ChainClient['rpc'] }).rpc;
+  if (vout !== undefined && vout !== null && rpc !== undefined) {
+    try {
+      const output = await rpc<{ confirmations?: number } | null>('gettxout', [
+        transactionId,
+        vout,
+        true,
+      ]);
+      if (typeof output?.confirmations === 'number') {
+        return output.confirmations;
+      }
+    } catch {
+      // A null answer (no such unspent output) or an error: ask for the
+      // transaction instead
+    }
+  }
   try {
     const tx = await chain.getRawTransactionVerbose(transactionId);
     return tx.confirmations ?? 0;
@@ -317,6 +349,8 @@ export const waitForLockupConfirmations = async (options: {
   swapId: string;
   lockupId: string;
   receiving: IChainClient;
+  /** The lockup's output, so a node without txindex can count (gettxout) */
+  lockupVout?: number | null;
   stop: () => string | undefined;
   pollMs?: number;
 }): Promise<string | undefined> => {
@@ -326,7 +360,11 @@ export const waitForLockupConfirmations = async (options: {
 
   let said = false;
   for (;;) {
-    const have = await lockupConfirmationCount(receiving, lockupId);
+    const have = await lockupConfirmationCount(
+      receiving,
+      lockupId,
+      options.lockupVout,
+    );
     if (have >= needed) {
       if (said) {
         logger.info(
@@ -495,6 +533,7 @@ export const checkLockupOutsideLock = async ({
       swapId,
       lockupId,
       receiving,
+      lockupVout,
       stop: lockWindow.stop,
       pollMs: windowPollMs,
     });

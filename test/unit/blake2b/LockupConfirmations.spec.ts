@@ -1,5 +1,6 @@
 import {
   BLAKE2B_LOCKUP_CONFIRMATIONS,
+  SHA256_LOCKUP_CONFIRMATIONS,
   lockupConfirmationCount,
   lockupConfirmationsNeeded,
   waitForLockupConfirmations,
@@ -50,16 +51,94 @@ describe('confirmations of the user lockup before SwapSha locks', () => {
     lines.length = 0;
   });
 
-  test('two on the BLAKE2b chain, one on the SHA-256 chain', () => {
+  // The second reviewer's finding H; the operator's choice of Dec 22
+  test('two on both chains', () => {
     expect(BLAKE2B_LOCKUP_CONFIRMATIONS).toEqual(2);
+    expect(SHA256_LOCKUP_CONFIRMATIONS).toEqual(2);
     expect(lockupConfirmationsNeeded('BTC')).toEqual(2);
-    expect(lockupConfirmationsNeeded('SHA256')).toEqual(1);
+    expect(lockupConfirmationsNeeded('SHA256')).toEqual(2);
   });
 
-  test('a SHA-256 lockup is not waited for: its node is not even asked', async () => {
-    const sha = node('SHA256', [1]);
+  test('a SHA-256 lockup with one confirmation waits for the next block', async () => {
+    const sha = node('SHA256', [1, 2]);
     await expect(wait(sha.client)).resolves.toBeUndefined();
-    expect(sha.asked()).toEqual(0);
+    expect(sha.asked()).toEqual(2);
+    expect(lines[0]).toEqual(
+      'Waiting for 2 confirmations of SHA256 lockup lockup of Chain Swap swap before locking (it has 1)',
+    );
+  });
+
+  // The pruned SHA-256 node has no txindex: the unspent lockup output
+  // gives the count
+  describe('counting by the lockup output (gettxout)', () => {
+    const withOutput = (answers: unknown[]) => {
+      const calls: unknown[][] = [];
+      let asked = 0;
+      const client = {
+        symbol: 'SHA256',
+        rpc: async (method: string, params: unknown[]) => {
+          calls.push([method, ...params]);
+          const answer = answers[Math.min(asked, answers.length - 1)];
+          asked += 1;
+          if (answer instanceof Error) throw answer;
+          return answer;
+        },
+        getRawTransactionVerbose: async () => ({
+          txid: 'lockup',
+          confirmations: 7,
+        }),
+      } as unknown as IChainClient;
+      return { client, calls };
+    };
+
+    test('the confirmations of the output are used when the node has it', async () => {
+      const { client, calls } = withOutput([{ confirmations: 2 }]);
+      await expect(
+        lockupConfirmationCount(client, 'lockup', 1),
+      ).resolves.toEqual(2);
+      expect(calls).toEqual([['gettxout', 'lockup', 1, true]]);
+    });
+
+    test('no such output, or an error: the transaction is asked for', async () => {
+      const none = withOutput([null]);
+      await expect(
+        lockupConfirmationCount(none.client, 'lockup', 1),
+      ).resolves.toEqual(7);
+      const failing = withOutput([new Error('no result in RPC response')]);
+      await expect(
+        lockupConfirmationCount(failing.client, 'lockup', 1),
+      ).resolves.toEqual(7);
+    });
+
+    test('without the index of the output, gettxout is not asked', async () => {
+      const { client, calls } = withOutput([{ confirmations: 2 }]);
+      await expect(lockupConfirmationCount(client, 'lockup')).resolves.toEqual(
+        7,
+      );
+      expect(calls).toEqual([]);
+    });
+
+    test('the wait passes the output on', async () => {
+      const { client, calls } = withOutput([
+        { confirmations: 1 },
+        { confirmations: 2 },
+      ]);
+      await expect(
+        waitForLockupConfirmations({
+          logger,
+          swapId: 'swap',
+          lockupId: 'lockup',
+          receiving: client,
+          lockupVout: 0,
+          stop: () => undefined,
+          pollMs: 1,
+        }),
+      ).resolves.toBeUndefined();
+      expect(calls).toEqual([
+        ['gettxout', 'lockup', 0, true],
+        ['gettxout', 'lockup', 0, true],
+      ]);
+    });
   });
 
   test('a BLAKE2b lockup with two confirmations goes on at once', async () => {
