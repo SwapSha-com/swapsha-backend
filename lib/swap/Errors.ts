@@ -143,4 +143,10 @@ export default {
     message: 'incorrect asset was sent',
     code: concatErrorCode(ErrorCodePrefix.Swap, 31),
   }),
+  // SwapSha (lib/blake2b/QuoteDeadline.ts): the page maps the code to its
+  // plain words, so the message starts with it
+  QUOTE_EXPIRED: (quoteMinutes: number, lateMinutes: number): Error => ({
+    message: `QUOTE_EXPIRED: the payment was first seen ${lateMinutes} minute(s) after the ${quoteMinutes} minutes this swap's price stands; it is not swapped at that price, refund it and make a new swap`,
+    code: concatErrorCode(ErrorCodePrefix.Swap, 32),
+  }),
 };

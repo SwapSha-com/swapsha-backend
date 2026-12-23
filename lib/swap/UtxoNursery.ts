@@ -18,6 +18,7 @@ import {
   isTxConfirmed,
   splitPairId,
 } from '../Utils';
+import { QUOTE_MINUTES, quoteLateMinutes } from '../blake2b/QuoteDeadline';
 import type { IChainClient } from '../chain/ChainClient';
 import {
   SwapUpdateEvent,
@@ -181,6 +182,10 @@ class UtxoNursery extends TypedEventEmitter<{
       return;
     }
 
+    // The second reviewer's finding A: the quote is judged when the lockup
+    // is first seen, not when it confirms (lib/blake2b/QuoteDeadline.ts)
+    const firstSighting = swap.status === SwapUpdateEvent.SwapCreated;
+
     const lockupResult = await ChainSwapRepository.setUserLockupTransaction(
       swap,
       TxView.of(transaction).id,
@@ -203,6 +208,18 @@ class UtxoNursery extends TypedEventEmitter<{
       this.logger.debug(
         `Not acting on lockup transaction of ${swapTypeToPrettyString(swap.type)} Swap ${swap.id} because lockup failed already`,
       );
+      return;
+    }
+
+    const lateBy = firstSighting
+      ? quoteLateMinutes(swap.chainSwap?.createdAt)
+      : undefined;
+    if (lateBy !== undefined) {
+      this.emit('chainSwap.lockup.failed', {
+        swap,
+        reason: Errors.QUOTE_EXPIRED(QUOTE_MINUTES, lateBy).message,
+      });
+
       return;
     }
 

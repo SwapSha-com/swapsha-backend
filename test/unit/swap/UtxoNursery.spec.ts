@@ -1054,6 +1054,77 @@ describe('UtxoNursery', () => {
       getOutputValueSpy.mockRestore();
     });
 
+    // The second reviewer's finding A: a quote stands for 20 minutes
+    describe('quote deadline', () => {
+      const run = async (
+        status: SwapUpdateEvent,
+        minutesAgo: number,
+      ): Promise<{ failed: jest.Mock; locked: jest.Mock }> => {
+        const checkChainSwapTransaction = nursery['checkChainSwapTransaction'];
+        const tx = chainLockupTransaction();
+        const mockChainSwap = {
+          ...chainSwap(tx, { expectedAmount: 123 }, status),
+          chainSwap: {
+            createdAt: new Date(Date.now() - minutesAgo * 60_000),
+          },
+        };
+        ChainSwapRepository.setUserLockupTransaction = jest
+          .fn()
+          .mockResolvedValue({
+            outcome: LockupWriteOutcome.Acquired,
+            swap: mockChainSwap,
+          });
+        const getOutputValueSpy = jest
+          .spyOn(Core, 'getOutputValue')
+          .mockReturnValue(123);
+
+        const failed = jest.fn();
+        const locked = jest.fn();
+        nursery.on('chainSwap.lockup.failed', failed);
+        nursery.on('chainSwap.lockup', locked);
+
+        await checkChainSwapTransaction(
+          mockChainSwap as any,
+          btcChainClient,
+          btcWallet,
+          tx.transaction,
+          TransactionStatus.Confirmed,
+        );
+
+        nursery.removeListener('chainSwap.lockup.failed', failed);
+        nursery.removeListener('chainSwap.lockup', locked);
+        getOutputValueSpy.mockRestore();
+        return { failed, locked };
+      };
+
+      test('a lockup first seen after 20 minutes fails with QUOTE_EXPIRED', async () => {
+        const { failed, locked } = await run(SwapUpdateEvent.SwapCreated, 26);
+
+        expect(locked).not.toHaveBeenCalled();
+        expect(failed).toHaveBeenCalledTimes(1);
+        expect(failed.mock.calls[0][0].reason).toMatch(
+          /^QUOTE_EXPIRED: the payment was first seen 6 minute\(s\) after the 20 minutes/,
+        );
+      });
+
+      test('a lockup first seen within 20 minutes goes on', async () => {
+        const { failed, locked } = await run(SwapUpdateEvent.SwapCreated, 19);
+
+        expect(failed).not.toHaveBeenCalled();
+        expect(locked).toHaveBeenCalledTimes(1);
+      });
+
+      test('a lockup seen in time is not judged again when it confirms later', async () => {
+        const { failed, locked } = await run(
+          SwapUpdateEvent.TransactionMempool,
+          45,
+        );
+
+        expect(failed).not.toHaveBeenCalled();
+        expect(locked).toHaveBeenCalledTimes(1);
+      });
+    });
+
     test('should emit an unconfirmed chain swap lockup when zero-conf is accepted', async () => {
       const checkChainSwapTransaction = nursery['checkChainSwapTransaction'];
       const tx = chainLockupTransaction();
