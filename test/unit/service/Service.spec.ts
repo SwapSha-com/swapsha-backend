@@ -16,7 +16,12 @@ import {
   getUnixTime,
 } from '../../../lib/Utils';
 import ApiErrors from '../../../lib/api/Errors';
+import * as LockupChecks from '../../../lib/blake2b/LockupChecks';
 import { setMainnetLock } from '../../../lib/blake2b/MainnetLock';
+import {
+  resetSighashModes,
+  setSighashMode,
+} from '../../../lib/blake2b/SighashMode';
 import ArkClient from '../../../lib/chain/ArkClient';
 import ChainClient from '../../../lib/chain/ChainClient';
 import {
@@ -3751,6 +3756,117 @@ describe('Service', () => {
         fee,
         label,
       );
+    });
+
+    // The second reviewer's finding C: a withdrawal runs the coin check
+    describe('the coin check of a withdrawal (finding C)', () => {
+      const address = 'bcrt1qmv7axanlc090h2j79ufg530eaw88w8rfglnjl3';
+      let guard: jest.SpyInstance;
+
+      beforeEach(() => {
+        // BTC is the BLAKE2b chain here and LTC stands for its SHA-256 partner
+        setSighashMode('BTC', 'unified');
+        setSighashMode('LTC', 'legacy');
+        mockSendToAddress.mockClear();
+        mockSweepWallet.mockClear();
+        guard = jest.spyOn(LockupChecks, 'guardProviderCoins');
+      });
+
+      afterEach(() => {
+        guard.mockRestore();
+        resetSighashModes();
+      });
+
+      test('sends when the coins are proven unique', async () => {
+        guard.mockResolvedValue(undefined);
+
+        await service.sendCoins('BTC', address, 1, 'out');
+
+        expect(guard).toHaveBeenCalledTimes(1);
+        expect(guard.mock.calls[0][2]).toBe(currencies.get('BTC')!.chainClient);
+        expect(guard.mock.calls[0][3]).toBe(currencies.get('LTC')!.chainClient);
+        expect(guard.mock.calls[0][4].before).toEqual('withdrawal "out"');
+        expect(mockSendToAddress).toHaveBeenCalledTimes(1);
+      });
+
+      test('refuses when the coins cannot be proven, and sends nothing', async () => {
+        guard.mockResolvedValue(
+          'PROVIDER_GUARD: cannot prove BTC provider coins are unique: x',
+        );
+
+        await expect(
+          service.sendCoins('BTC', address, 1, 'out'),
+        ).rejects.toThrow(/^Nothing was sent\. PROVIDER_GUARD/);
+        await expect(
+          service.sendCoins('BTC', address, 1, 'out', true),
+        ).rejects.toThrow(/^Nothing was sent/);
+
+        expect(mockSendToAddress).not.toHaveBeenCalled();
+        expect(mockSweepWallet).not.toHaveBeenCalled();
+      });
+
+      test('a send short of funds after a quarantine names the coins', async () => {
+        guard.mockImplementation(async (...args: any[]) => {
+          args[4].onQuarantine([
+            { outpoint: 'aa:1', amount: 2725, reason: 'also exists' },
+          ]);
+          return undefined;
+        });
+        mockSendToAddress.mockRejectedValueOnce(
+          new Error('Insufficient funds'),
+        );
+
+        const error = await service
+          .sendCoins('BTC', address, 1, 'out')
+          .catch((e) => e);
+
+        expect(error.message).toMatch(/^Nothing was sent\. PROVIDER_GUARD/);
+        expect(error.message).toContain('aa:1 (2725)');
+        expect(error.message).toContain('Insufficient funds');
+      });
+
+      test('a funds error with nothing quarantined is passed on', async () => {
+        guard.mockResolvedValue(undefined);
+        mockSendToAddress.mockRejectedValueOnce(
+          new Error('Insufficient funds'),
+        );
+
+        await expect(
+          service.sendCoins('BTC', address, 1, 'out'),
+        ).rejects.toThrow(/^Insufficient funds$/);
+      });
+
+      test('another error after a quarantine is passed on', async () => {
+        guard.mockImplementation(async (...args: any[]) => {
+          args[4].onQuarantine([{ outpoint: 'aa:1', amount: 1, reason: 'x' }]);
+          return undefined;
+        });
+        mockSendToAddress.mockRejectedValueOnce(new Error('fee too low'));
+
+        await expect(
+          service.sendCoins('BTC', address, 1, 'out'),
+        ).rejects.toThrow(/^fee too low$/);
+      });
+
+      test('checks the SHA-256 side too', async () => {
+        guard.mockResolvedValue('PROVIDER_GUARD: no');
+
+        await expect(
+          service.sendCoins('LTC', address, 1, 'out'),
+        ).rejects.toThrow(/^Nothing was sent/);
+        expect(guard.mock.calls[0][2]).toBe(currencies.get('LTC')!.chainClient);
+        expect(guard.mock.calls[0][3]).toBe(currencies.get('BTC')!.chainClient);
+      });
+
+      test('does not check wallets outside the two chains', async () => {
+        resetSighashModes();
+        guard.mockResolvedValue('PROVIDER_GUARD: no');
+
+        await service.sendCoins('BTC', address, 1, 'out');
+
+        expect(guard).not.toHaveBeenCalled();
+        expect(mockSendToAddress).toHaveBeenCalledTimes(1);
+      });
     });
 
     test('should sweep BTC', async () => {

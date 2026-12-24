@@ -2,7 +2,7 @@ import type Logger from '../Logger';
 import { formatError } from '../Utils';
 import type ChainClient from '../chain/ChainClient';
 import type { IChainClient } from '../chain/ChainClient';
-import { quarantineSharedCoins } from './ProviderCoins';
+import { type Quarantined, quarantineSharedCoins } from './ProviderCoins';
 import {
   D18_LIMITS,
   WalkBudget,
@@ -246,9 +246,17 @@ export const guardProviderCoins = async (
   swapId: string,
   sending: IChainClient,
   receiving: IChainClient,
-  options: { stop?: WalkStop; beforeWalk?: () => Promise<void> } = {},
+  options: {
+    stop?: WalkStop;
+    beforeWalk?: () => Promise<void>;
+    /** What the check is run before, for the log (a lockup by default) */
+    before?: string;
+    /** Told of the coins this pass locked in the wallet */
+    onQuarantine?: (coins: Quarantined[]) => void;
+  } = {},
 ): Promise<string | undefined> => {
   const fork = getReplayForkHeight();
+  const before = options.before ?? `lockup of Chain Swap ${swapId}`;
   try {
     if (fork === undefined) {
       throw new Error('fork height unknown');
@@ -264,14 +272,17 @@ export const guardProviderCoins = async (
         beforeWalk: options.beforeWalk,
       },
     );
+    if (quarantined.length > 0) {
+      options.onQuarantine?.(quarantined);
+    }
     for (const coin of quarantined) {
       logger.error(
-        `Quarantined ${sending.symbol} provider coin ${coin.outpoint} (${coin.amount}) before lockup of Chain Swap ${swapId}: ${coin.reason}. It is locked in the wallet; move it out.`,
+        `Quarantined ${sending.symbol} provider coin ${coin.outpoint} (${coin.amount}) before ${before}: ${coin.reason}. It is locked in the wallet; move it out.`,
       );
     }
     if (checked > 0) {
       logger.debug(
-        `${sending.symbol} provider coins re-checked before lockup of Chain Swap ${swapId}: ${checked} new transaction(s) walked`,
+        `${sending.symbol} provider coins re-checked before ${before}: ${checked} new transaction(s) walked`,
       );
     }
     return undefined;

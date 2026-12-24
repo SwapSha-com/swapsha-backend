@@ -16,6 +16,11 @@ export const setSighashMode = (symbol: string, mode: SighashMode): void => {
   modes.set(symbol, mode);
 };
 
+/** Test hook: forget every configured mode */
+export const resetSighashModes = (): void => {
+  modes.clear();
+};
+
 export const sighashModeFor = (symbol: string): SighashMode =>
   modes.get(symbol) ?? 'legacy';
 

@@ -34,6 +34,7 @@ import ApiErrors from '../api/Errors';
 import { checkPreimageHashLength, errorsNotToLog } from '../api/Utils';
 import { chainPaceReason, staleChainReason } from '../blake2b/ChainPace';
 import { type CoinCheckState, CoinChecks } from '../blake2b/CoinCheck';
+import { guardProviderCoins } from '../blake2b/LockupChecks';
 import { checkSwapsAllowed, swapsStatus } from '../blake2b/MainnetLock';
 import {
   LOCKED_STATUSES,
@@ -44,6 +45,7 @@ import {
   swapSize,
 } from '../blake2b/OpenLockups';
 import { isReplayPair } from '../blake2b/ReplayGuard';
+import { isSwapshaBitcoinCurrency } from '../blake2b/SighashMode';
 import type { Timeouts as ArkTimeouts } from '../chain/ArkClient';
 import type ArkClient from '../chain/ArkClient';
 import ElementsClient from '../chain/ElementsClient';
@@ -139,6 +141,13 @@ type NetworkContracts = {
   supportedContracts: Map<number, ContractAddressesWithFeatures>;
   tokens: Map<string, string>;
 };
+
+/**
+ * The second reviewer's finding C (Dec 21): the most a withdrawal waits for
+ * the coin check, inside the 60 seconds the package's Withdraw action gives
+ * the backend, so a refusal reaches the operator instead of a timeout
+ */
+export const WITHDRAWAL_GUARD_MS = 45_000;
 
 const isTransactionNotFoundError = (error: unknown) => {
   const formattedError = formatError(error).toLowerCase();
@@ -2644,9 +2653,77 @@ class Service {
       throw Errors.CURRENCY_NOT_FOUND(symbol);
     }
 
-    return sendAll
-      ? wallet.sweepWallet(address, fee, label)
-      : wallet.sendToAddress(address, amount, fee, label);
+    return this.guardWithdrawal(symbol, label).then(async (quarantined) => {
+      try {
+        return await (sendAll
+          ? wallet.sweepWallet(address, fee, label)
+          : wallet.sendToAddress(address, amount, fee, label));
+      } catch (error) {
+        // The check just locked coins, so the wallet may now be too poor for
+        // the amount: say why, not only "Insufficient funds"
+        if (
+          quarantined.length > 0 &&
+          /insufficient funds/i.test(formatError(error))
+        ) {
+          throw new Error(
+            `Nothing was sent. PROVIDER_GUARD: ${quarantined.length} ${symbol} coin(s) also exist on the other chain, so a send that spends them could be replayed there. They are locked in the wallet and left out, and what is left cannot cover ${sendAll ? 'the sweep' : amount}: ${quarantined.map((coin) => `${coin.outpoint} (${coin.amount})`).join(', ')}. Move those coins out, or send less (${formatError(error)})`,
+          );
+        }
+        throw error;
+      }
+    });
+  };
+
+  /**
+   * The second reviewer's finding C (Dec 21): a withdrawal from a wallet of
+   * the two chains runs the same D26 check a lockup runs. A coin deposited
+   * since the last check may also exist on the other chain, and a send that
+   * spends it could be replayed there, paying the address twice. Coins found
+   * shared are locked in the wallet by the check, so the send leaves them
+   * out; coins that cannot be proven either way refuse the send.
+   */
+  private guardWithdrawal = async (
+    symbol: string,
+    label: string,
+  ): Promise<{ outpoint: string; amount: number; reason: string }[]> => {
+    const quarantined: { outpoint: string; amount: number; reason: string }[] =
+      [];
+    if (!isSwapshaBitcoinCurrency(symbol)) {
+      return quarantined;
+    }
+
+    const partner = Array.from(this.currencies.keys()).find(
+      (other) => isSwapshaBitcoinCurrency(other) && isReplayPair(other, symbol),
+    );
+    const sending = this.currencies.get(symbol)?.chainClient;
+    const receiving =
+      partner === undefined
+        ? undefined
+        : this.currencies.get(partner)?.chainClient;
+    if (sending === undefined || receiving === undefined) {
+      return quarantined;
+    }
+
+    const until = Date.now() + WITHDRAWAL_GUARD_MS;
+    const refusal = await guardProviderCoins(
+      this.logger,
+      label,
+      sending,
+      receiving,
+      {
+        before: `withdrawal "${label}"`,
+        stop: () =>
+          Date.now() > until
+            ? `the coin check before a withdrawal may take ${WITHDRAWAL_GUARD_MS / 1000}s at most; nothing was sent, try again`
+            : undefined,
+        onQuarantine: (coins) => quarantined.push(...coins),
+      },
+    );
+    if (refusal !== undefined) {
+      this.logger.error(`Refusing to send ${symbol}: ${refusal}`);
+      throw new Error(`Nothing was sent. ${refusal}`);
+    }
+    return quarantined;
   };
 
   private getGasPrice = async (provider: Provider) => {
