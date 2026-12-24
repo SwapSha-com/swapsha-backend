@@ -96,28 +96,44 @@ describe('OpenLockups', () => {
       ).toBeUndefined();
     });
 
-    test('refused once the user leg no longer outlasts SwapSha', () => {
-      // 16 BTC blocks at 100 minutes need 400 SHA-256 blocks at 4
+    // The second reviewer's note: at the swing bounds this had no slack
+    test('SHA-256 blocks while the BLAKE2b chain makes none do not refuse', () => {
       expect(
         timeoutGapReason(
-          { symbol: 'BTC', pace: btc, blocksLeft: 16 },
-          { symbol: 'SHA256', pace: sha, blocksLeft: 399 },
-        ),
-      ).toMatch(/^TIMEOUT_GAP: .* 399 SHA256 .* 400 are needed/);
-    });
-
-    test('the other direction, SwapSha on SHA-256', () => {
-      // 18 SHA-256 blocks at 20 minutes need 360 BTC blocks at 1
-      expect(
-        timeoutGapReason(
-          { symbol: 'SHA256', pace: sha, blocksLeft: 18 },
-          { symbol: 'BTC', pace: btc, blocksLeft: 360 },
+          { symbol: 'BTC', pace: btc, blocksLeft: 18 },
+          { symbol: 'SHA256', pace: sha, blocksLeft: 446 },
         ),
       ).toBeUndefined();
       expect(
         timeoutGapReason(
           { symbol: 'SHA256', pace: sha, blocksLeft: 18 },
-          { symbol: 'BTC', pace: btc, blocksLeft: 359 },
+          { symbol: 'BTC', pace: btc, blocksLeft: 355 },
+        ),
+      ).toBeUndefined();
+    });
+
+    test('refused once the user leg no longer outlasts SwapSha', () => {
+      // 16 BTC blocks at 20 minutes need 80 SHA-256 blocks at 4
+      expect(
+        timeoutGapReason(
+          { symbol: 'BTC', pace: btc, blocksLeft: 16 },
+          { symbol: 'SHA256', pace: sha, blocksLeft: 79 },
+        ),
+      ).toMatch(/^TIMEOUT_GAP: .* 79 SHA256 .* 80 are needed/);
+    });
+
+    test('the other direction, SwapSha on SHA-256', () => {
+      // 18 SHA-256 blocks at 20 minutes need 120 BTC blocks at 3
+      expect(
+        timeoutGapReason(
+          { symbol: 'SHA256', pace: sha, blocksLeft: 18 },
+          { symbol: 'BTC', pace: btc, blocksLeft: 120 },
+        ),
+      ).toBeUndefined();
+      expect(
+        timeoutGapReason(
+          { symbol: 'SHA256', pace: sha, blocksLeft: 18 },
+          { symbol: 'BTC', pace: btc, blocksLeft: 119 },
         ),
       ).toMatch(/^TIMEOUT_GAP: /);
     });

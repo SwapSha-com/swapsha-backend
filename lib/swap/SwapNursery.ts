@@ -1668,8 +1668,8 @@ class SwapNursery extends TypedEventEmitter<SwapNurseryEvents> {
       }
 
       // Review finding G (Dec 23), first guard: the user's leg must still
-      // outlast SwapSha's at the swing bounds, judged now and not only when
-      // the swap was made
+      // outlast SwapSha's at the measured pace bounds, judged now and not
+      // only when the swap was made
       const userHeight = (await subject.receiving.getBlockchainInfo()).blocks;
       const gap = timeoutGapReason(
         {

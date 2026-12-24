@@ -1,6 +1,6 @@
 import { splitPairId } from '../Utils';
 import { SwapUpdateEvent } from '../consts/Enums';
-import { type PaceBounds, blocksToOutlastSwing } from './ChainPace';
+import { type PaceBounds, blocksToOutlast } from './ChainPace';
 
 /**
  * The second reviewer's finding G (Dec 21), accepted with guards by the
@@ -18,8 +18,11 @@ import { type PaceBounds, blocksToOutlastSwing } from './ChainPace';
  *   while paid ones count against it; a lockup is refused if it would pass
  *   it (the user refunds with SwapSha's help);
  * - right before SwapSha locks, the user's remaining blocks must still
- *   outlast SwapSha's remaining ones at the swing bounds (the reviewer's
- *   note on H1: the gap is otherwise only judged when the swap is made);
+ *   outlast SwapSha's remaining ones at the measured pace bounds (the
+ *   reviewer's note on H1: the gap is otherwise only judged when the swap
+ *   is made). Not the swing bounds: the swap was sized at creation to
+ *   exactly those, so a single block on the user's chain before one on
+ *   SwapSha's would have refused a healthy swap;
  * - the package's alerts health check names any unclaimed lockup on a
  *   chain whose newest block is too old (startos/overview.ts).
  */
@@ -95,14 +98,14 @@ export const openLockupReason = (
 
 /**
  * Why SwapSha may not lock now, or undefined: the user's leg no longer
- * outlasts SwapSha's at the swing bounds. `serverBlocksLeft` on `server`
- * (SwapSha's chain), `userBlocksLeft` on `user`.
+ * outlasts SwapSha's at the measured pace bounds (SwapSha's chain at its
+ * slowest, the user's at its fastest). `server` is SwapSha's chain.
  */
 export const timeoutGapReason = (
   server: { symbol: string; pace: PaceBounds; blocksLeft: number },
   user: { symbol: string; pace: PaceBounds; blocksLeft: number },
 ): string | undefined => {
-  const needed = blocksToOutlastSwing(
+  const needed = blocksToOutlast(
     Math.max(0, server.blocksLeft),
     server.pace,
     user.pace,
