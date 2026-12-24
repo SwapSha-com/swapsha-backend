@@ -1,8 +1,13 @@
 import ChainService, {
   BROADCAST_MAX_HEX,
+  NodeBusy,
+  RPC_AT_ONCE,
   SCANS_WAITING_MAX,
+  SCAN_ABANDONED_MS,
   SCAN_FRESH_MS,
+  SCAN_REST_MAX_MS,
   STATUS_CACHE_MS,
+  limited,
   syncProblem,
   toSats,
 } from '../../../lib/client/ChainService';
@@ -30,6 +35,7 @@ type Answers = Record<string, (params: unknown[]) => unknown>;
 const setup = (answers: Answers = {}, { synced = true } = {}) => {
   let now = 1_800_000_000_000;
   const calls: { method: string; params: unknown[] }[] = [];
+  const rests: { ms: number; resolve: () => void }[] = [];
   const info = {
     blocks: 1_000,
     headers: synced ? 1_000 : 1_010,
@@ -53,11 +59,19 @@ const setup = (answers: Answers = {}, { synced = true } = {}) => {
 
   const service = new ChainService(
     { SHA256: rpc },
-    { now: () => now, maxTipAgeMinutes: 120 },
+    {
+      now: () => now,
+      maxTipAgeMinutes: 120,
+      wait: (ms) =>
+        new Promise((resolve) => {
+          rests.push({ ms, resolve });
+        }),
+    },
   );
   return {
     service,
     calls,
+    rests,
     info,
     count: (method: string) => calls.filter((c) => c.method === method).length,
     advance: (ms: number) => {
@@ -385,6 +399,77 @@ describe('ChainService', () => {
     const failed = await none.get('/fee-estimates');
     expect(failed.status).toEqual(502);
     expect(body(failed).node).toEqual('SHA256');
+    expect(body(failed).minimum).toBeUndefined();
+
+    // Third review, P4: no rate, but the least the node takes
+    const minimum = setup({
+      estimatesmartfee: () => ({ errors: ['Insufficient data'] }),
+      getmempoolinfo: () => ({ mempoolminfee: 0.0000234, minrelaytxfee: 1e-5 }),
+    });
+    const withMinimum = await minimum.get('/fee-estimates');
+    expect(withMinimum.status).toEqual(502);
+    expect(body(withMinimum).minimum).toEqual(2.34);
+  });
+
+  // Third review, K3 (Dec 20)
+  test('a node gets a few requests at a time, the rest in order', async () => {
+    const pending: ((value: string) => void)[] = [];
+    const started: string[] = [];
+    const rpc = limited(
+      ((method: string) => {
+        started.push(method);
+        return new Promise((resolve) => pending.push(resolve));
+      }) as unknown as Rpc,
+      2,
+      2,
+    );
+    const calls = ['a', 'b', 'c', 'd'].map((method) => rpc<string>(method));
+    await expect(rpc('e')).rejects.toBeInstanceOf(NodeBusy);
+    expect(started).toEqual(['a', 'b']);
+
+    pending[1]('b');
+    await expect(calls[1]).resolves.toEqual('b');
+    await flush();
+    expect(started).toEqual(['a', 'b', 'c']);
+
+    pending[0]('a');
+    pending[2]('c');
+    await flush();
+    expect(started).toEqual(['a', 'b', 'c', 'd']);
+    pending[3]('d');
+    await Promise.all(calls);
+
+    // All places are free again
+    void rpc('f');
+    void rpc('g');
+    expect(started).toEqual(['a', 'b', 'c', 'd', 'f', 'g']);
+  });
+
+  test('a failed request gives its place back', async () => {
+    const rpc = limited(
+      (async () => {
+        throw new RpcError('no');
+      }) as Rpc,
+      1,
+    );
+    for (let i = 0; i < 3; i++) {
+      await expect(rpc('a')).rejects.toThrow('no');
+    }
+  });
+
+  test('a node with too many requests waiting is named', async () => {
+    const s = setup({ gettxout: () => new Promise(() => {}) });
+    await s.get('/blocks/tip/height');
+    const waiting = Array.from({ length: RPC_AT_ONCE + 200 }, () =>
+      s.get(`/tx/${txid}/out/0`),
+    );
+    await flush();
+    const reply = await s.get(`/tx/${txid}/out/0`);
+    expect(waiting).toHaveLength(RPC_AT_ONCE + 200);
+    expect(reply.status).toEqual(503);
+    expect(body(reply).error).toEqual(
+      'Your SHA-256 node has too many requests waiting. Try again in a moment.',
+    );
   });
 
   describe('address UTXOs', () => {
@@ -447,7 +532,7 @@ describe('ChainService', () => {
       ]);
       // and again without another scan, while the tip is the same
       await get(`/address/${address}/utxo`);
-      expect(count('scantxoutset')).toEqual(3); // start, two status
+      expect(count('scantxoutset')).toEqual(2); // start, one status
     });
 
     test('a new block makes a finished scan stale after a moment', async () => {
@@ -495,6 +580,84 @@ describe('ChainService', () => {
       expect(
         (await get(`/address/${addresses[addresses.length - 1]}/utxo`)).status,
       ).toEqual(202);
+    });
+
+    // Third review, K3 (Dec 20)
+    test('after a scan the node rests as long as the scan took', async () => {
+      const { get, pending, rests, advance } = scanner();
+      await get(`/address/${address}/utxo`);
+      advance(90_000);
+      pending[0].resolve(found);
+      await flush();
+
+      // The one that is done answers at once, the next one waits
+      expect((await get(`/address/${address}/utxo`)).status).toEqual(200);
+      advance(20_000);
+      const next = await get(`/address/${address}1/utxo`);
+      expect(body(next)).toEqual({
+        scanning: true,
+        progress: null,
+        waiting: 1,
+      });
+      await flush();
+      expect(pending).toHaveLength(1);
+      expect(rests.map((r) => r.ms)).toEqual([70_000]);
+
+      // Asked for meanwhile: no second rest, no second loop
+      await get(`/address/${address}2/utxo`);
+      expect(rests).toHaveLength(1);
+
+      advance(50_000);
+      await get(`/address/${address}1/utxo`);
+      advance(20_000);
+      rests[0].resolve();
+      await flush();
+      expect(pending).toHaveLength(2);
+      expect(pending[1].address).toEqual(`addr(${address}1)`);
+    });
+
+    test('a very long scan is not followed by a very long rest', async () => {
+      const { get, pending, rests, advance } = scanner();
+      await get(`/address/${address}/utxo`);
+      advance(SCAN_REST_MAX_MS * 3);
+      pending[0].resolve(found);
+      await flush();
+      await get(`/address/${address}1/utxo`);
+      await flush();
+      expect(rests.map((r) => r.ms)).toEqual([SCAN_REST_MAX_MS]);
+    });
+
+    test('an address nobody asks about any more loses its place', async () => {
+      const { get, pending, advance } = scanner();
+      await get(`/address/${address}/utxo`);
+      for (let i = 1; i <= SCANS_WAITING_MAX; i++) {
+        await get(`/address/${address}${i}/utxo`);
+      }
+      expect((await get(`/address/${address}X/utxo`)).status).toEqual(429);
+
+      // Only number 3 keeps asking
+      advance(SCAN_ABANDONED_MS);
+      await get(`/address/${address}3/utxo`);
+      advance(1);
+      expect(body(await get(`/address/${address}X/utxo`)).waiting).toEqual(2);
+
+      // The running one has taken no time by the clock of the rest
+      pending[0].resolve(found);
+      await flush();
+      expect(pending).toHaveLength(1);
+    });
+
+    test('how far the scan is, is asked of the node once per moment', async () => {
+      const { get, count, advance } = scanner();
+      for (let i = 0; i < 5; i++) {
+        expect(body(await get(`/address/${address}/utxo`)).progress).toEqual(
+          42,
+        );
+      }
+      expect(count('scantxoutset')).toEqual(2);
+      advance(STATUS_CACHE_MS);
+      await get(`/address/${address}/utxo`);
+      expect(count('scantxoutset')).toEqual(3);
     });
 
     test('a failed scan is told once, then starts over', async () => {

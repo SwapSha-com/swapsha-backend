@@ -12,7 +12,7 @@ import { NodeUnreachable, type Rpc, RpcError } from './NodeRpc';
  *   GET  /{chain}/tx/{txid}/hex[?height=N]    the raw transaction
  *   GET  /{chain}/tx/{txid}/outspend/{vout}   whether an output is spent
  *   GET  /{chain}/address/{address}/utxo      the address's unspent outputs (a UTXO set scan)
- *   GET  /{chain}/fee-estimates               sat/vB by target
+ *   GET  /{chain}/fee-estimates               sat/vB by target; without one, `minimum`
  *   POST /{chain}/tx                          broadcast, the body is the hex
  *
  * The operator's choice (Dec 12, D67): a node that is not in sync answers
@@ -26,6 +26,14 @@ import { NodeUnreachable, type Rpc, RpcError } from './NodeRpc';
  * that is what the page asks before it claims. Finding an address's outputs
  * with nothing to go on takes a scan of the UTXO set, minutes on mainnet,
  * one at a time per node: the route starts it and answers 202 until done.
+ *
+ * Third review, K3 (Dec 20): the page is open to anyone, so the nodes are
+ * kept free here. A node rests after a scan for as long as the scan took
+ * (SCAN_REST_MAX_MS at most), so others that use it get their turn; an
+ * address nobody asks about any more loses its place; and at most
+ * RPC_AT_ONCE other requests are with a node at a time. There is no limit
+ * per caller on purpose: through Tor every caller has the same address, and
+ * a limit they share would let one script stop everyone's claims.
  *
  * Nothing is logged per request (D36): no addresses, no transaction IDs.
  */
@@ -41,6 +49,7 @@ export type ChainServiceOptions = {
   /** A tip older than this means the node has lost the network (D30: 120) */
   maxTipAgeMinutes?: number;
   now?: () => number;
+  wait?: (ms: number) => Promise<void>;
   logger?: Logger;
 };
 
@@ -48,7 +57,17 @@ export const MAX_TIP_AGE_MINUTES = 120;
 export const STATUS_CACHE_MS = 3_000;
 export const SCAN_TIMEOUT_MS = 20 * 60_000;
 /** Scans waiting behind the running one, per chain; more are turned away */
-export const SCANS_WAITING_MAX = 3;
+export const SCANS_WAITING_MAX = 20;
+/**
+ * A waiting scan not asked about for this long loses its place (K3). A page
+ * in the background may ask only once a minute.
+ */
+export const SCAN_ABANDONED_MS = 3 * 60_000;
+/** The longest a node rests after a scan (K3) */
+export const SCAN_REST_MAX_MS = 5 * 60_000;
+/** Requests with a node at a time, the scan aside, and behind them (K3) */
+export const RPC_AT_ONCE = 4;
+export const RPC_WAITING_MAX = 200;
 /** A finished scan answers polls this long after a new block */
 export const SCAN_FRESH_MS = 60_000;
 export const SCANS_KEPT = 50;
@@ -119,8 +138,44 @@ type Utxo = {
   status: { confirmed: true; block_height: number };
 };
 
+/** Too many requests are waiting for the node */
+export class NodeBusy extends Error {}
+
+/** At most `atOnce` calls run at a time, the others in the order they came */
+export const limited = (
+  rpc: Rpc,
+  atOnce = RPC_AT_ONCE,
+  waitingMax = RPC_WAITING_MAX,
+): Rpc => {
+  let running = 0;
+  const waiting: (() => void)[] = [];
+  return async (method, params, timeoutMs) => {
+    if (running >= atOnce) {
+      if (waiting.length >= waitingMax) {
+        throw new NodeBusy();
+      }
+      // The call that ends hands its place over, so `running` stays
+      await new Promise<void>((resolve) => waiting.push(resolve));
+    } else {
+      running++;
+    }
+    try {
+      return await rpc(method, params, timeoutMs);
+    } finally {
+      const next = waiting.shift();
+      if (next !== undefined) {
+        next();
+      } else {
+        running--;
+      }
+    }
+  };
+};
+
 type Scan = {
   address: string;
+  /** When somebody last asked about it */
+  asked: number;
   done?:
     | { at: number; tip: string; utxos: Utxo[] }
     | { at: number; error: string };
@@ -132,14 +187,21 @@ class Chain {
   private readonly scans = new Map<string, Scan>();
   private readonly waiting: Scan[] = [];
   private running?: Scan;
+  private progress?: { at: number; value: number | null };
+  private scansRun = false;
+  private restUntil = 0;
+  private readonly rpc: Rpc;
 
   constructor(
     public readonly symbol: string,
-    private readonly rpc: Rpc,
+    private readonly node: Rpc,
     private readonly maxTipAgeMinutes: number,
     private readonly now: () => number,
+    private readonly wait: (ms: number) => Promise<void>,
     private readonly logger: Logger,
-  ) {}
+  ) {
+    this.rpc = limited(node);
+  }
 
   public getStatus = async (): Promise<ChainStatus> => {
     if (this.status && this.now() - this.status.at < STATUS_CACHE_MS) {
@@ -307,6 +369,24 @@ class Chain {
   };
 
   /**
+   * The least the node takes a transaction at, in sat/vB. Third review, P4
+   * (Dec 20): given when there is no fee rate, so the page can still claim
+   * at what the swap set aside instead of waiting for a rate.
+   */
+  public getMinimumFeeRate = async (): Promise<number | undefined> => {
+    try {
+      const { mempoolminfee, minrelaytxfee } = await this.rpc<{
+        mempoolminfee?: number;
+        minrelaytxfee?: number;
+      }>('getmempoolinfo', [], FEE_RPC_TIMEOUT_MS);
+      const rate = Math.max(mempoolminfee ?? 0, minrelaytxfee ?? 0) * 1e5;
+      return rate > 0 ? Math.ceil(rate * 100) / 100 : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  /**
    * The address's unspent outputs, from a scan of the UTXO set. Returns the
    * list once a scan made at this tip (or finished a moment ago) is there;
    * else starts or joins one and says it is running.
@@ -335,13 +415,15 @@ class Chain {
       }
       this.scans.delete(address);
     } else if (known !== undefined) {
+      known.asked = this.now();
       return this.scanState(known);
     }
 
+    this.dropAbandoned();
     if (this.waiting.length >= SCANS_WAITING_MAX) {
       return { full: true };
     }
-    const scan: Scan = { address };
+    const scan: Scan = { address, asked: this.now() };
     this.scans.set(address, scan);
     while (this.scans.size > SCANS_KEPT) {
       const oldest = [...this.scans.entries()].find(
@@ -357,9 +439,26 @@ class Chain {
     return this.scanState(scan);
   };
 
+  /** Scans still waiting that nobody asked about for a while (K3) */
+  private dropAbandoned = () => {
+    const since = this.now() - SCAN_ABANDONED_MS;
+    for (let i = this.waiting.length - 1; i >= 0; i--) {
+      if (this.waiting[i].asked < since) {
+        const [scan] = this.waiting.splice(i, 1);
+        this.scans.delete(scan.address);
+      }
+    }
+  };
+
   private scanState = async (scan: Scan) => {
     let progress: number | null = null;
-    if (this.running === scan) {
+    if (
+      this.running === scan &&
+      this.progress !== undefined &&
+      this.now() - this.progress.at < STATUS_CACHE_MS
+    ) {
+      progress = this.progress.value;
+    } else if (this.running === scan) {
       try {
         const state = await this.rpc<{ progress: number } | null>(
           'scantxoutset',
@@ -367,6 +466,7 @@ class Chain {
           FEE_RPC_TIMEOUT_MS,
         );
         progress = state?.progress ?? null;
+        this.progress = { at: this.now(), value: progress };
       } catch {
         // only the number is missing
       }
@@ -379,51 +479,67 @@ class Chain {
   };
 
   private runScans = async () => {
-    if (this.running !== undefined) {
+    if (this.scansRun) {
       return;
     }
-    let scan: Scan | undefined;
-    while ((scan = this.waiting.shift()) !== undefined) {
-      this.running = scan;
-      const started = this.now();
-      try {
-        const result = await this.rpc<{
-          success: boolean;
-          bestblock: string;
-          unspents: {
-            txid: string;
-            vout: number;
-            amount: number;
-            height: number;
-          }[];
-        }>(
-          'scantxoutset',
-          ['start', [`addr(${scan.address})`]],
-          SCAN_TIMEOUT_MS,
-        );
-        if (!result.success) {
-          throw new Error('the node did not finish the scan');
+    this.scansRun = true;
+    try {
+      while (this.waiting.length > 0) {
+        const rest = this.restUntil - this.now();
+        if (rest > 0) {
+          await this.wait(rest);
         }
-        scan.done = {
-          at: this.now(),
-          tip: result.bestblock,
-          utxos: result.unspents.map((u) => ({
-            txid: u.txid,
-            vout: u.vout,
-            value: toSats(u.amount),
-            status: { confirmed: true, block_height: u.height },
-          })),
-        };
-        this.logger.info(
-          `${this.symbol}: scanned the UTXO set in ${Math.round((this.now() - started) / 1_000)}s`,
-        );
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        scan.done = { at: this.now(), error: message };
-        this.logger.warn(`${this.symbol}: a UTXO set scan failed: ${message}`);
+        this.dropAbandoned();
+        const scan = this.waiting.shift();
+        if (scan !== undefined) {
+          await this.runScan(scan);
+        }
       }
+    } finally {
+      this.scansRun = false;
+    }
+  };
+
+  private runScan = async (scan: Scan) => {
+    this.running = scan;
+    this.progress = undefined;
+    const started = this.now();
+    try {
+      // Not through the limit: it takes minutes, and runs one at a time
+      const result = await this.node<{
+        success: boolean;
+        bestblock: string;
+        unspents: {
+          txid: string;
+          vout: number;
+          amount: number;
+          height: number;
+        }[];
+      }>('scantxoutset', ['start', [`addr(${scan.address})`]], SCAN_TIMEOUT_MS);
+      if (!result.success) {
+        throw new Error('the node did not finish the scan');
+      }
+      scan.done = {
+        at: this.now(),
+        tip: result.bestblock,
+        utxos: result.unspents.map((u) => ({
+          txid: u.txid,
+          vout: u.vout,
+          value: toSats(u.amount),
+          status: { confirmed: true, block_height: u.height },
+        })),
+      };
+      this.logger.info(
+        `${this.symbol}: scanned the UTXO set in ${Math.round((this.now() - started) / 1_000)}s`,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      scan.done = { at: this.now(), error: message };
+      this.logger.warn(`${this.symbol}: a UTXO set scan failed: ${message}`);
     }
     this.running = undefined;
+    this.restUntil =
+      this.now() + Math.min(this.now() - started, SCAN_REST_MAX_MS);
   };
 }
 
@@ -456,6 +572,8 @@ class ChainService {
           rpc,
           options.maxTipAgeMinutes ?? MAX_TIP_AGE_MINUTES,
           options.now ?? Date.now,
+          options.wait ??
+            ((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
           logger,
         ),
       );
@@ -487,6 +605,13 @@ class ChainService {
         return fail(
           502,
           `Your ${chainLabel(chain.symbol)} node is not answering.`,
+          { node: chain.symbol },
+        );
+      }
+      if (error instanceof NodeBusy) {
+        return fail(
+          503,
+          `Your ${chainLabel(chain.symbol)} node has too many requests waiting. Try again in a moment.`,
           { node: chain.symbol },
         );
       }
@@ -590,7 +715,7 @@ class ChainService {
         return fail(
           502,
           `Your ${chainLabel(chain.symbol)} node gave no fee rate.`,
-          { node: chain.symbol },
+          { node: chain.symbol, minimum: await chain.getMinimumFeeRate() },
         );
       }
       return json(
