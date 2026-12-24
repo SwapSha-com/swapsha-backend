@@ -1,3 +1,5 @@
+import { ripemd160 } from '@noble/hashes/legacy.js';
+import { sha256 } from '@noble/hashes/sha2.js';
 import fs from 'node:fs';
 import type ChainClient from '../chain/ChainClient';
 import type { IChainClient } from '../chain/ChainClient';
@@ -28,7 +30,9 @@ import {
  *   - confirmed before the fork          -> shared (common history)
  *   - coinbase after the fork            -> unique to this chain
  *   - on the BLAKE2b chain, any input
- *     signed with SIGHASH_UNIFIED        -> unique (invalid on SHA-256)
+ *     proven signed with SIGHASH_UNIFIED -> unique (invalid on SHA-256);
+ *                                            proven means the spent output fixes
+ *                                            which item is the signature (finding E)
  *   - any input unique                   -> unique (missing on the other chain)
  *   - an input the other chain already
  *     spent in a different transaction  -> unique (a conflicting spend: the
@@ -121,13 +125,129 @@ export const isUnifiedSignature = (element: string): boolean => {
   );
 };
 
-/** True when any input of the transaction opted in to SIGHASH_UNIFIED. */
-export const optsIn = (tx: RawTransaction): boolean =>
-  tx.vin.some((input) => {
-    if (/\|UNIFIED\]/.test(input.scriptSig?.asm ?? '')) return true;
-    const first = input.txinwitness?.[0];
-    return first !== undefined && isUnifiedSignature(first);
-  });
+const hexOf = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
+const hash160Hex = (hex: string) =>
+  hexOf(ripemd160(sha256(Buffer.from(hex, 'hex'))));
+
+/** The data pushes of a script made of data pushes only, else undefined. */
+export const dataPushes = (hex: string): string[] | undefined => {
+  const bytes = Buffer.from(hex, 'hex');
+  const pushes: string[] = [];
+  let i = 0;
+  while (i < bytes.length) {
+    const op = bytes[i++];
+    let length: number;
+    if (op >= 0x01 && op <= 0x4b) {
+      length = op;
+    } else if (op === 0x4c && i + 1 <= bytes.length) {
+      length = bytes[i++];
+    } else if (op === 0x4d && i + 2 <= bytes.length) {
+      length = bytes.readUInt16LE(i);
+      i += 2;
+    } else {
+      return undefined;
+    }
+    if (i + length > bytes.length) return undefined;
+    pushes.push(bytes.subarray(i, i + length).toString('hex'));
+    i += length;
+  }
+  return pushes;
+};
+
+/**
+ * The second reviewer's finding E (Dec 21): the signature of `input` that
+ * the output it spends
+ * proves is checked, or undefined when the output's type does not prove any.
+ * What a witness item looks like proves nothing: in a P2WSH or tapscript
+ * spend the spender chooses the items and the script decides which one is
+ * checked, so a junk item ending in 0x21 can sit beside a real legacy
+ * signature. Only these cases fix the position of the signature, each tied to
+ * the spent output by its hash or key:
+ *
+ *   P2WPKH         witness [signature, key], hash160(key) is the program
+ *   P2PKH          scriptSig <signature> <key>, hash160(key) is the hash
+ *   P2SH-P2WPKH    scriptSig <0014 hash160(key)>, witness [signature, key]
+ *   P2TR key path  witness [signature], the only item
+ *
+ * Everything else (P2WSH, P2SH, tapscript, bare scripts) is not proven.
+ */
+export const provenSignature = (
+  input: RawTransaction['vin'][number],
+  spentScript: string,
+): string | undefined => {
+  const witness = input.txinwitness ?? [];
+  const scriptSig = input.scriptSig?.hex ?? '';
+  const spent = spentScript.toLowerCase();
+
+  const witnessKeyHash = /^0014([0-9a-f]{40})$/.exec(spent)?.[1];
+  if (witnessKeyHash !== undefined) {
+    return scriptSig === '' &&
+      witness.length === 2 &&
+      /^0[23][0-9a-f]{64}$/.test(witness[1]) &&
+      hash160Hex(witness[1]) === witnessKeyHash
+      ? witness[0]
+      : undefined;
+  }
+
+  if (/^5120[0-9a-f]{64}$/.test(spent)) {
+    return scriptSig === '' && witness.length === 1 ? witness[0] : undefined;
+  }
+
+  const keyHash = /^76a914([0-9a-f]{40})88ac$/.exec(spent)?.[1];
+  if (keyHash !== undefined) {
+    const pushes = dataPushes(scriptSig);
+    return witness.length === 0 &&
+      pushes?.length === 2 &&
+      hash160Hex(pushes[1]) === keyHash
+      ? pushes[0]
+      : undefined;
+  }
+
+  const scriptHash = /^a914([0-9a-f]{40})87$/.exec(spent)?.[1];
+  if (scriptHash !== undefined) {
+    const pushes = dataPushes(scriptSig);
+    const redeem = pushes?.length === 1 ? pushes[0] : undefined;
+    return redeem !== undefined &&
+      /^0014[0-9a-f]{40}$/.test(redeem) &&
+      hash160Hex(redeem) === scriptHash &&
+      witness.length === 2 &&
+      hash160Hex(witness[1]) === redeem.slice(4)
+      ? witness[0]
+      : undefined;
+  }
+
+  return undefined;
+};
+
+/** Cheap filter: could this input be a SIGHASH_UNIFIED signed spend? */
+const mayBeUnified = (input: RawTransaction['vin'][number]): boolean =>
+  (input.txinwitness ?? []).some(isUnifiedSignature) ||
+  (dataPushes(input.scriptSig?.hex ?? '') ?? []).some(isUnifiedSignature);
+
+/**
+ * True when an input of the transaction is proven to carry a signature made
+ * with SIGHASH_UNIFIED: the output it spends fixes which item is the
+ * signature (provenSignature), and that item has the unified bit. The
+ * transaction is valid on the BLAKE2b chain, so the signature verified
+ * there, and it cannot verify on the SHA-256 chain. `spentScript` reads the
+ * scriptPubKey of an output being spent; undefined when it cannot be read,
+ * which counts as not proven.
+ */
+export const optsIn = async (
+  tx: RawTransaction,
+  spentScript: (
+    input: RawTransaction['vin'][number],
+  ) => Promise<string | undefined>,
+): Promise<boolean> => {
+  for (const input of tx.vin) {
+    if (!mayBeUnified(input)) continue;
+    const script = await spentScript(input);
+    if (script === undefined) continue;
+    const signature = provenSignature(input, script);
+    if (signature !== undefined && isUnifiedSignature(signature)) return true;
+  }
+  return false;
+};
 
 const isCoinbase = (tx: RawTransaction) =>
   tx.vin.length === 1 &&
@@ -309,16 +429,41 @@ const findConflictOnOther = async (
 };
 
 /**
+ * Reads the scriptPubKey of an output an input spends, from the transaction
+ * that made it. A transaction that cannot be read is not proven (undefined),
+ * except that a stopped walk stays stopped.
+ */
+const spentScriptReader =
+  (client: IChainClient, forkHeight: number, options: Options) =>
+  async (input: RawTransaction['vin'][number]): Promise<string | undefined> => {
+    try {
+      const parent = await fetchTransaction(client, input.txid, {
+        oracle: options.other,
+        floor: forkHeight,
+        stop: options.stop,
+        budget: options.budget,
+      });
+      return parent.vout?.[input.vout]?.scriptPubKey?.hex;
+    } catch (error) {
+      if (error instanceof WalkStopped) throw error;
+      return undefined;
+    }
+  };
+
+/**
  * What a transaction proves by itself, without its inputs: confirmed before
  * the fork (shared), a post-fork coinbase, or on the BLAKE2b chain an input
  * signed with SIGHASH_UNIFIED (unique). Undefined when its inputs decide.
  */
-const directVerdict = (
+const directVerdict = async (
   tx: RawTransaction,
   tip: number,
   forkHeight: number,
   isBlake2b: boolean,
-): Verdict | undefined => {
+  spentScript: (
+    input: RawTransaction['vin'][number],
+  ) => Promise<string | undefined>,
+): Promise<Verdict | undefined> => {
   const height =
     tx.confirmations !== undefined && tx.confirmations > 0
       ? tip - tx.confirmations + 1
@@ -332,7 +477,7 @@ const directVerdict = (
   if (isCoinbase(tx)) {
     return { verdict: 'unique', reason: `post-fork coinbase ${tx.txid}` };
   }
-  if (isBlake2b && optsIn(tx)) {
+  if (isBlake2b && (await optsIn(tx, spentScript))) {
     return {
       verdict: 'unique',
       reason: `${tx.txid} is signed with SIGHASH_UNIFIED`,
@@ -385,7 +530,13 @@ export const classifyCoin = async (
 
   let result: Verdict;
   const direct = await coinbaseAlsoThere(
-    directVerdict(tx, tip, forkHeight, options.isBlake2b),
+    await directVerdict(
+      tx,
+      tip,
+      forkHeight,
+      options.isBlake2b,
+      spentScriptReader(client, forkHeight, options),
+    ),
     tx,
     options.other,
     heightOf(tx, tip),
@@ -578,7 +729,13 @@ export const classifyNearestFirst = async (
       let direct: Verdict | undefined;
       try {
         direct = await coinbaseAlsoThere(
-          directVerdict(tx, tip, forkHeight, options.isBlake2b),
+          await directVerdict(
+            tx,
+            tip,
+            forkHeight,
+            options.isBlake2b,
+            spentScriptReader(client, forkHeight, options),
+          ),
           tx,
           options.other,
           heightOf(tx, tip),
@@ -905,16 +1062,31 @@ const uniqueByChain = new Map<string, Map<string, Verdict>>();
  */
 let verdictFile: string | undefined;
 
+/**
+ * The second reviewer's finding E (Dec 21): version of the rules the saved
+ * verdicts were reached
+ * under. A file without it (or with an older one) was written while the
+ * opt-in rule took the first witness item for a signature, so a verdict that
+ * came from that rule ("is signed with SIGHASH_UNIFIED", and every coin
+ * below it, which carry its reason) is dropped when the file is read; the
+ * others (coinbase, conflicting spend) stand. Dropped coins are walked again
+ * under the real check the next time they are met; on a pruned node whose
+ * blocks are gone that may refuse them, which is the safe side.
+ */
+export const VERDICT_RULES = 2;
+const FROM_OPT_IN_RULE = /is signed with SIGHASH_UNIFIED$/;
+
 export const setVerdictFile = (path: string | undefined) => {
   verdictFile = path;
   if (path === undefined || !fs.existsSync(path)) return;
-  const stored = JSON.parse(fs.readFileSync(path, 'utf8')) as Record<
-    string,
-    Record<string, string>
-  >;
+  const { _rules, ...stored } = JSON.parse(fs.readFileSync(path, 'utf8')) as {
+    _rules?: number;
+  } & Record<string, Record<string, string>>;
+  const current = _rules === VERDICT_RULES;
   for (const [symbol, verdicts] of Object.entries(stored)) {
     const known = uniqueByChain.get(symbol) ?? new Map<string, Verdict>();
     for (const [txid, reason] of Object.entries(verdicts)) {
+      if (!current && FROM_OPT_IN_RULE.test(reason)) continue;
       known.set(txid, { verdict: 'unique', reason });
     }
     uniqueByChain.set(symbol, known);
@@ -942,7 +1114,9 @@ let flushesAtExit = false;
 const writeVerdicts = () => {
   saveTimer = undefined;
   if (verdictFile === undefined) return;
-  const out: Record<string, Record<string, string>> = {};
+  const out: { _rules: number } & Record<string, any> = {
+    _rules: VERDICT_RULES,
+  };
   for (const [symbol, known] of uniqueByChain) {
     const skip = passing.get(symbol);
     out[symbol] = Object.fromEntries(

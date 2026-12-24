@@ -46,11 +46,13 @@ describe('L7: the verdict store', () => {
     resetUniqueCache();
   });
 
-  const stored = () =>
-    JSON.parse(fs.readFileSync(file, 'utf8')) as Record<
-      string,
-      Record<string, string>
-    >;
+  // The file also carries the rule version (_rules); only the chains count here
+  const stored = () => {
+    const { _rules, ...chains } = JSON.parse(
+      fs.readFileSync(file, 'utf8'),
+    ) as Record<string, any>;
+    return chains as Record<string, Record<string, string>>;
+  };
 
   test('a swap check is written to the file, but not on every addition', () => {
     rememberUnique('SHA256', new Map([['a', unique('why a')]]));

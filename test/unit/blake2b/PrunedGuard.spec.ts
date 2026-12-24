@@ -2,8 +2,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  VERDICT_RULES,
   flushVerdicts,
   resetUniqueCache,
+  seededMemo,
   setVerdictFile,
   verifyProviderCoins,
 } from '../../../lib/blake2b/ProviderCoins';
@@ -148,5 +150,36 @@ describe('D26 wallet guard on a node without txindex (D38)', () => {
       verifyProviderCoins(pruned.client, other(), FORK, { isBlake2b: false }),
     ).resolves.toContain('all unique');
     expect(pruned.locks).toEqual([]);
+  });
+
+  test('verdicts from before the fake signature fix: the opt-in ones are dropped, the others kept', () => {
+    const file = path.join(
+      fs.mkdtempSync(path.join(os.tmpdir(), 'swapsha-')),
+      'blake2b-verdicts.json',
+    );
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        SHA256: {
+          spoofed: 'abc is signed with SIGHASH_UNIFIED',
+          mined: 'post-fork coinbase def',
+        },
+      }),
+    );
+    resetUniqueCache();
+    setVerdictFile(file);
+    expect([...seededMemo('SHA256').keys()]).toEqual(['mined']);
+
+    // Written again under the new rules, the opt-in kind is kept
+    resetUniqueCache();
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        _rules: VERDICT_RULES,
+        SHA256: { proven: 'abc is signed with SIGHASH_UNIFIED' },
+      }),
+    );
+    setVerdictFile(file);
+    expect([...seededMemo('SHA256').keys()]).toEqual(['proven']);
   });
 });

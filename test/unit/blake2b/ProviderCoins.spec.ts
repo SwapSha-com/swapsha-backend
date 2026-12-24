@@ -1,6 +1,10 @@
+import { ripemd160 } from '@noble/hashes/legacy.js';
+import { sha256 } from '@noble/hashes/sha2.js';
 import { ChainIdentityError } from '../../../lib/blake2b/ChainIdentity';
 import {
+  dataPushes,
   isUnifiedSignature,
+  provenSignature,
   resetUniqueCache,
   verifyProviderCoins,
 } from '../../../lib/blake2b/ProviderCoins';
@@ -14,7 +18,12 @@ type FakeTx = {
   coinbase?: boolean;
   parents?: string[];
   witness0?: string;
+  // A whole witness, when the first item alone is not the story
+  witness?: string[];
+  scriptSigHex?: string;
   asm?: string;
+  // scriptPubKey of output 0, what a spender of it spends
+  spk?: string;
 };
 
 // Real signature shapes: DER + 0x21, Schnorr + 0x21, DER + 0x01, Schnorr 64B
@@ -22,6 +31,20 @@ const DER_UNIFIED = `3044${'00'.repeat(68)}21`;
 const SCHNORR_UNIFIED = `${'ab'.repeat(64)}21`;
 const DER_ALL = `3044${'00'.repeat(68)}01`;
 const SCHNORR_DEFAULT = 'ab'.repeat(64);
+
+const hash160 = (hex: string) =>
+  Buffer.from(ripemd160(sha256(Buffer.from(hex, 'hex')))).toString('hex');
+const KEY = `02${'22'.repeat(32)}`;
+const P2WPKH = `0014${hash160(KEY)}`;
+const P2PKH = `76a914${hash160(KEY)}88ac`;
+const P2TR = `5120${'33'.repeat(32)}`;
+const push = (hex: string) =>
+  `${(hex.length / 2).toString(16).padStart(2, '0')}${hex}`;
+// Review finding 5: a junk item shaped like a unified signature
+const JUNK_UNIFIED = `${'00'.repeat(64)}21`;
+// <key> OP_CHECKSIGVERIFY, and a 33 byte script that checks nothing
+const CHECKSIG_SCRIPT = `21${KEY}ad`;
+const NO_CHECK_SCRIPT = `02aabb1d${'44'.repeat(28)}`;
 
 const chain = (
   symbol: string,
@@ -47,9 +70,11 @@ const chain = (
           : (t.parents ?? []).map((p) => ({
               txid: p,
               vout: 0,
-              scriptSig: { asm: t.asm ?? '', hex: '' },
-              txinwitness: t.witness0 === undefined ? [] : [t.witness0],
+              scriptSig: { asm: t.asm ?? '', hex: t.scriptSigHex ?? '' },
+              txinwitness:
+                t.witness ?? (t.witness0 === undefined ? [] : [t.witness0]),
             })),
+        vout: [{ n: 0, value: 1, scriptPubKey: { hex: t.spk ?? '' } }],
       };
     }),
     // Like RpcClient: a null result is rejected, not returned
@@ -121,8 +146,8 @@ describe('verifyProviderCoins', () => {
     const xbt = chain(
       'XBT',
       {
-        old: { height: 150, coinbase: true },
-        deposit: { height: 280, parents: ['old'], witness0: DER_UNIFIED },
+        old: { height: 150, coinbase: true, spk: P2TR },
+        deposit: { height: 280, parents: ['old'], witness0: SCHNORR_UNIFIED },
       },
       ['deposit'],
     );
@@ -131,15 +156,168 @@ describe('verifyProviderCoins', () => {
     ).resolves.toContain('all unique');
   });
 
-  test('on XBT, a legacy scriptSig marked UNIFIED counts as opted in', async () => {
+  test('on XBT, a P2WPKH spend signed unified counts as opted in', async () => {
     const xbt = chain(
       'XBT',
       {
-        old: { height: 150, coinbase: true },
+        old: { height: 150, coinbase: true, spk: P2WPKH },
+        deposit: {
+          height: 280,
+          parents: ['old'],
+          witness: [DER_UNIFIED, KEY],
+        },
+      },
+      ['deposit'],
+    );
+    await expect(
+      verifyProviderCoins(xbt, chain('BTC', {}, []), FORK, { isBlake2b: true }),
+    ).resolves.toContain('all unique');
+  });
+
+  describe('a fake signature does not opt in (review finding 5)', () => {
+    const refused = (txs: Record<string, FakeTx>) =>
+      expect(
+        verifyProviderCoins(
+          chain('XBT', txs, ['deposit']),
+          chain('BTC', {}, []),
+          FORK,
+          { isBlake2b: true },
+        ),
+      ).rejects.toThrow(
+        /can be replayed|can exist on the BTC chain too|cannot fetch ancestor/,
+      );
+
+    test('junk item first, a legacy signature below it, in a P2WSH spend', () =>
+      // The reference proof of concept: script <key> OP_CHECKSIGVERIFY, the
+      // real signature is legacy and the item in front of it is junk
+      refused({
+        old: {
+          height: 150,
+          coinbase: true,
+          spk: `0020${Buffer.from(sha256(Buffer.from(CHECKSIG_SCRIPT, 'hex'))).toString('hex')}`,
+        },
+        deposit: {
+          height: 280,
+          parents: ['old'],
+          witness: [JUNK_UNIFIED, DER_ALL, CHECKSIG_SCRIPT],
+        },
+      }));
+
+    test('a P2WSH spend whose script checks nothing, shaped like P2WPKH', () =>
+      refused({
+        old: {
+          height: 150,
+          coinbase: true,
+          spk: `0020${Buffer.from(sha256(Buffer.from(NO_CHECK_SCRIPT, 'hex'))).toString('hex')}`,
+        },
+        deposit: {
+          height: 280,
+          parents: ['old'],
+          witness: [DER_UNIFIED, NO_CHECK_SCRIPT],
+        },
+      }));
+
+    test('a unified-looking item in a tapscript spend', () =>
+      refused({
+        old: { height: 150, coinbase: true, spk: P2TR },
+        deposit: {
+          height: 280,
+          parents: ['old'],
+          witness: [SCHNORR_UNIFIED, '51', `c0${'55'.repeat(32)}`],
+        },
+      }));
+
+    test('a P2WPKH shaped witness whose key is not the spent key', () =>
+      refused({
+        old: { height: 150, coinbase: true, spk: P2WPKH },
+        deposit: {
+          height: 280,
+          parents: ['old'],
+          witness: [DER_UNIFIED, `03${'99'.repeat(32)}`],
+        },
+      }));
+
+    test('an asm that says UNIFIED without a signature behind it', () =>
+      refused({
+        old: { height: 150, coinbase: true, spk: P2PKH },
         deposit: {
           height: 280,
           parents: ['old'],
           asm: '3044...[ALL|UNIFIED] 02ab',
+          scriptSigHex: push(DER_ALL) + push(KEY),
+        },
+      }));
+
+    test('a parent that cannot be read is not proven', () =>
+      refused({
+        deposit: {
+          height: 280,
+          parents: ['missing'],
+          witness0: SCHNORR_UNIFIED,
+        },
+      }));
+  });
+
+  describe('provenSignature', () => {
+    const input = (witness: string[], scriptSigHex = '') =>
+      ({
+        txid: 'p',
+        vout: 0,
+        scriptSig: { asm: '', hex: scriptSigHex },
+        txinwitness: witness,
+        sequence: 0,
+      }) as any;
+
+    test('P2WPKH, P2PKH, P2SH-P2WPKH and the Taproot key path', () => {
+      expect(provenSignature(input([DER_UNIFIED, KEY]), P2WPKH)).toBe(
+        DER_UNIFIED,
+      );
+      expect(
+        provenSignature(input([], push(DER_UNIFIED) + push(KEY)), P2PKH),
+      ).toBe(DER_UNIFIED);
+      const redeem = `0014${hash160(KEY)}`;
+      expect(
+        provenSignature(
+          input([DER_UNIFIED, KEY], push(redeem)),
+          `a914${hash160(redeem)}87`,
+        ),
+      ).toBe(DER_UNIFIED);
+      expect(provenSignature(input([SCHNORR_UNIFIED]), P2TR)).toBe(
+        SCHNORR_UNIFIED,
+      );
+    });
+
+    test('nothing for scripts that do not fix the signature', () => {
+      expect(provenSignature(input([SCHNORR_UNIFIED, '51', 'c0']), P2TR)).toBe(
+        undefined,
+      );
+      expect(
+        provenSignature(
+          input([JUNK_UNIFIED, CHECKSIG_SCRIPT]),
+          `0020${'11'.repeat(32)}`,
+        ),
+      ).toBe(undefined);
+      expect(provenSignature(input([DER_UNIFIED, KEY]), '')).toBe(undefined);
+    });
+
+    test('dataPushes reads pushes only', () => {
+      expect(dataPushes(push('aabb') + push('cc'))).toEqual(['aabb', 'cc']);
+      expect(dataPushes(`${push('aabb')}ac`)).toBeUndefined();
+      expect(dataPushes('4c')).toBeUndefined();
+      expect(dataPushes('05aabb')).toBeUndefined();
+    });
+  });
+
+  test('on XBT, a P2PKH scriptSig with a unified signature counts as opted in', async () => {
+    const xbt = chain(
+      'XBT',
+      {
+        old: { height: 150, coinbase: true, spk: P2PKH },
+        deposit: {
+          height: 280,
+          parents: ['old'],
+          asm: '3044...[ALL|UNIFIED] 02ab',
+          scriptSigHex: push(DER_UNIFIED) + push(KEY),
         },
       },
       ['deposit'],
