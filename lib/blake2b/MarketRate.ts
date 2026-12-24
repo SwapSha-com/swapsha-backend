@@ -11,6 +11,15 @@
  * after that new swaps are turned down until a good answer arrives. Swaps
  * already made carry on at their agreed amounts.
  *
+ * Third review, P6 (Dec 20; the operator, Dec 24: 5%): there is one source,
+ * and a wrong answer that is well formed became the rate within 30 seconds.
+ * A price more than `maxStepPercent` away from the last one accepted is held
+ * back: the pair keeps its rate and new swaps wait. Once the new price has
+ * held for `stepHoldSeconds`, over at least STEP_HOLD_ANSWERS answers that
+ * agree with each other, it is accepted and new swaps go on by themselves.
+ * A price back within the limit of the accepted one ends the wait at once.
+ * The first price after a start has nothing to be compared with.
+ *
  * D73: `operatorRate` is a rate set by hand, in force until its time runs
  * out; the price is asked for all the while, so the market rate is ready
  * the moment it ends. Only the operator's own build of the package sets it.
@@ -42,6 +51,8 @@ export type MarketRateConfig = {
   fallbackSeconds?: number;
   stampSeconds?: number;
   timeoutSeconds?: number;
+  maxStepPercent?: number;
+  stepHoldSeconds?: number;
 
   operatorRate?: OperatorRate;
 
@@ -77,7 +88,16 @@ export const marketRateDefaults = {
   fallbackSeconds: 300,
   stampSeconds: 120,
   timeoutSeconds: 25,
+  maxStepPercent: 5,
+  stepHoldSeconds: 150,
 };
+
+/** A held price is accepted after at least this many answers that agree */
+export const STEP_HOLD_ANSWERS = 5;
+
+/** How far `to` is from `from`, in percent of the smaller of the two */
+export const stepPercent = (from: number, to: number): number =>
+  (Math.max(from, to) / Math.min(from, to) - 1) * 100;
 
 export type MarketPrice = {
   // Quote coin per base coin: SHA-256 per BTC
@@ -177,6 +197,14 @@ export type MarketRateStatus = {
   ageSeconds?: number;
   freshSeconds: number;
   fallbackSeconds: number;
+  // A price held back because it moved too far in one step (P6)
+  held?: {
+    rate: number;
+    percent: number;
+    // How long it has held so far, and has to
+    seconds: number;
+    holdSeconds: number;
+  };
   operatorRate?: number;
   operatorRateUntil?: number;
   requests: {
@@ -200,8 +228,17 @@ export class MarketRateFeed {
   public readonly freshMs: number;
   public readonly fallbackMs: number;
   public readonly stampMs: number;
+  public readonly maxStep: number;
+  public readonly stepHoldMs: number;
 
   private last?: { price: MarketPrice; receivedAt: number };
+  // A price too far from the last one, waiting to be accepted (P6)
+  private held?: {
+    reference: number;
+    since: number;
+    answers: number;
+    rate: number;
+  };
   // The rate the pair was last given
   private applied?: number;
 
@@ -241,6 +278,13 @@ export class MarketRateFeed {
     this.freshMs = seconds('freshSeconds', config.freshSeconds);
     this.fallbackMs = seconds('fallbackSeconds', config.fallbackSeconds);
     this.stampMs = seconds('stampSeconds', config.stampSeconds);
+    this.stepHoldMs = seconds('stepHoldSeconds', config.stepHoldSeconds);
+    this.maxStep = config.maxStepPercent ?? marketRateDefaults.maxStepPercent;
+    if (!Number.isFinite(this.maxStep) || this.maxStep <= 0) {
+      throw new MarketRateError(
+        'rates.market.maxStepPercent must be above zero',
+      );
+    }
 
     if (this.fallbackMs < this.freshMs) {
       throw new MarketRateError(
@@ -311,7 +355,7 @@ export class MarketRateFeed {
         this.now(),
         this.stampMs,
       );
-      this.last = { price, receivedAt: this.now() };
+      this.receive(price);
       this.requests.failedInARow = 0;
       this.requests.lastError = undefined;
     } catch (error) {
@@ -324,6 +368,56 @@ export class MarketRateFeed {
     }
 
     this.apply();
+  };
+
+  /** Takes a good price, or holds it back when it moved too far (P6) */
+  private receive = (price: MarketPrice): void => {
+    const receivedAt = this.now();
+    const accepted = this.last?.price.rate;
+
+    if (
+      accepted === undefined ||
+      stepPercent(accepted, price.rate) <= this.maxStep
+    ) {
+      if (this.held !== undefined) {
+        this.log(
+          `The market price is back within ${this.maxStep}% of the last one (${price.rate} SHA-256 per BTC); new swaps go on`,
+        );
+      }
+      this.held = undefined;
+      this.last = { price, receivedAt };
+      return;
+    }
+
+    const held = this.held;
+    if (
+      held === undefined ||
+      stepPercent(held.reference, price.rate) > this.maxStep
+    ) {
+      this.held = {
+        reference: price.rate,
+        since: receivedAt,
+        answers: 1,
+        rate: price.rate,
+      };
+      this.log(
+        `The market price moved ${stepPercent(accepted, price.rate).toFixed(1)}% in one step, from ${accepted} to ${price.rate} SHA-256 per BTC (limit ${this.maxStep}%); new swaps wait until it has held for ${this.stepHoldMs / 1000} seconds`,
+      );
+      return;
+    }
+
+    held.answers++;
+    held.rate = price.rate;
+    if (
+      held.answers >= STEP_HOLD_ANSWERS &&
+      receivedAt - held.since >= this.stepHoldMs
+    ) {
+      this.log(
+        `The new market price has held for ${Math.round((receivedAt - held.since) / 1000)} seconds and is accepted: ${price.rate} SHA-256 per BTC`,
+      );
+      this.held = undefined;
+      this.last = { price, receivedAt };
+    }
   };
 
   /** Gives the pair the rate in force, when it changed */
@@ -363,6 +457,10 @@ export class MarketRateFeed {
         ? ''
         : ` (${this.requests.lastError})`;
 
+    if (this.held !== undefined) {
+      return `New swaps wait: the market price from ${XBT_LIVE_NAME} moved ${this.heldPercent()}% in one step (limit ${this.maxStep}%) and has to hold for ${this.stepHoldMs / 1000} seconds first${failure}; swaps already made carry on`;
+    }
+
     switch (this.state()) {
       case 'none':
         return `New swaps wait for a market price: ${XBT_LIVE_NAME} has not answered yet${failure}`;
@@ -401,6 +499,18 @@ export class MarketRateFeed {
           : Math.max(0, Math.round((this.now() - this.last.receivedAt) / 1000)),
       freshSeconds: this.freshMs / 1000,
       fallbackSeconds: this.fallbackMs / 1000,
+      held:
+        this.held === undefined
+          ? undefined
+          : {
+              rate: this.held.rate,
+              percent: this.heldPercent(),
+              seconds: Math.max(
+                0,
+                Math.round((this.now() - this.held.since) / 1000),
+              ),
+              holdSeconds: this.stepHoldMs / 1000,
+            },
       operatorRate: operator?.rate,
       operatorRateUntil: operator?.until,
       requests: { ...this.requests },
@@ -426,6 +536,9 @@ export class MarketRateFeed {
       ? this.last!.price.rate
       : undefined;
   };
+
+  private heldPercent = (): number =>
+    Math.round(stepPercent(this.last!.price.rate, this.held!.rate) * 10) / 10;
 
   private ageText = (): string => {
     const seconds = Math.round((this.now() - this.last!.receivedAt) / 1000);

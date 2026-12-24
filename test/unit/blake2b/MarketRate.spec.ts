@@ -4,6 +4,7 @@ import {
   MarketRateFeed,
   XBT_LIVE_URL,
   parseXbtLive,
+  stepPercent,
 } from '../../../lib/blake2b/MarketRate';
 
 // D69, D70, D72, D74: the rate follows xbt.live's price. The answers below
@@ -359,6 +360,139 @@ describe('MarketRateFeed', () => {
     await first;
     expect(feed.state()).toEqual('fresh');
     expect(feed.status().requests.total).toEqual(1);
+  });
+
+  // Third review, P6 (Dec 20; the operator, Dec 24: 5%)
+  describe('a price that moves too far in one step is held back', () => {
+    const btcUsd = 50_000;
+    const step = async (
+      s: ReturnType<typeof setup>,
+      price: number,
+      seconds = 30,
+    ) => {
+      s.advance(seconds);
+      s.good(price, btcUsd);
+      await s.feed.poll();
+    };
+
+    test('the step is measured the same way up and down', () => {
+      expect(stepPercent(100, 105)).toBeCloseTo(5, 10);
+      expect(stepPercent(105, 100)).toBeCloseTo(5, 10);
+      expect(stepPercent(100, 100)).toEqual(0);
+    });
+
+    test('up to 5% it is taken at once', async () => {
+      const s = setup();
+      await step(s, 100);
+      await step(s, 104.9);
+      await step(s, 100);
+      expect(s.rates).toHaveLength(3);
+      expect(s.feed.status().held).toBeUndefined();
+      expect(s.feed.reason()).toBeUndefined();
+    });
+
+    test('beyond it the old rate stays and new swaps wait, until it has held', async () => {
+      const s = setup();
+      await step(s, 100);
+      await step(s, 110);
+
+      expect(s.rates).toEqual([100 / btcUsd]);
+      expect(s.feed.reason()).toEqual(
+        'New swaps wait: the market price from xbt.live moved 10% in one step (limit 5%) and has to hold for 150 seconds first; swaps already made carry on',
+      );
+      expect(s.feed.status()).toMatchObject({
+        newSwaps: false,
+        rate: 100 / btcUsd,
+        held: {
+          rate: 110 / btcUsd,
+          percent: 10,
+          seconds: 0,
+          holdSeconds: 150,
+        },
+      });
+
+      // 30 to 120 seconds, moving a little: not yet
+      for (const price of [111, 109, 110, 112]) {
+        await step(s, price);
+        expect(s.feed.reason()).toMatch(/has to hold/);
+      }
+      expect(s.feed.status().held?.seconds).toEqual(120);
+      expect(s.rates).toHaveLength(1);
+
+      // 150 seconds: taken, and new swaps go on by themselves
+      await step(s, 111);
+      expect(s.rates).toEqual([100 / btcUsd, 111 / btcUsd]);
+      expect(s.feed.reason()).toBeUndefined();
+      expect(s.feed.status()).toMatchObject({ state: 'fresh', newSwaps: true });
+      expect(s.feed.status().held).toBeUndefined();
+    });
+
+    test('back at the old price, new swaps go on at once', async () => {
+      const s = setup();
+      await step(s, 100);
+      await step(s, 50);
+      expect(s.feed.reason()).toMatch(/moved 100%/);
+      await step(s, 101);
+      expect(s.feed.reason()).toBeUndefined();
+      expect(s.rates).toEqual([100 / btcUsd, 101 / btcUsd]);
+    });
+
+    test('another jump starts the wait over', async () => {
+      const s = setup();
+      await step(s, 100);
+      await step(s, 110);
+      await step(s, 110, 120);
+      await step(s, 130);
+      expect(s.feed.status().held).toMatchObject({ seconds: 0 });
+      for (let i = 0; i < 4; i++) {
+        await step(s, 130);
+      }
+      expect(s.rates).toHaveLength(1);
+      await step(s, 130);
+      expect(s.rates).toEqual([100 / btcUsd, 130 / btcUsd]);
+    });
+
+    test('time alone does not do it: enough answers have to agree', async () => {
+      const s = setup();
+      await step(s, 100);
+      await step(s, 110);
+      await step(s, 110, 600);
+      expect(s.feed.reason()).toMatch(/has to hold/);
+      for (let i = 0; i < 3; i++) {
+        await step(s, 110);
+      }
+      expect(s.feed.reason()).toBeUndefined();
+    });
+
+    test('an answer that is missing neither ends the wait nor counts', async () => {
+      const s = setup();
+      await step(s, 100);
+      await step(s, 110);
+      s.advance(30);
+      s.bad('HTTP 503');
+      await s.feed.poll();
+      expect(s.feed.reason()).toMatch(/first \(HTTP 503\)/);
+      expect(s.feed.status().held?.rate).toEqual(110 / btcUsd);
+    });
+
+    test("the limit and the wait are the configuration's", async () => {
+      const s = setup({ maxStepPercent: 20, stepHoldSeconds: 30 });
+      await step(s, 100);
+      await step(s, 115);
+      expect(s.rates).toHaveLength(2);
+      expect(() => setup({ maxStepPercent: 0 })).toThrow(/maxStepPercent/);
+      expect(() => setup({ stepHoldSeconds: 0 })).toThrow(/stepHoldSeconds/);
+    });
+
+    test('an operator rate is in force meanwhile, and new swaps with it', async () => {
+      const s = setup({
+        operatorRate: { rate: 0.003, until: start + 3_600_000 },
+      });
+      await step(s, 100);
+      await step(s, 110);
+      expect(s.feed.reason()).toBeUndefined();
+      expect(s.feed.status()).toMatchObject({ mode: 'operator', rate: 0.003 });
+    });
   });
 
   describe('D73: the operator rate', () => {
