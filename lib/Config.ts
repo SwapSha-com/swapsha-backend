@@ -267,6 +267,13 @@ type ConfigType = {
   // value done is kept in wallet-recovery.json in the data directory.
   recoverNodeWallets?: string;
 
+  // The second reviewer's finding B (lib/blake2b/BackupRestore.ts): set by the
+  // package after it restored a backup. Done once per value: the key indexes
+  // move forward by restoreKeyIndexMargin (10000), and node wallet sends the
+  // database does not know are listed in backup-restore.json.
+  restoredFromBackup?: string;
+  restoreKeyIndexMargin?: number;
+
   lokiEndpoint?: string;
   otlpEndpoint?: string;
   profilingEndpoint?: string;

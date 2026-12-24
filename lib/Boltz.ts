@@ -14,6 +14,10 @@ import { formatError, getVersion } from './Utils';
 import VersionCheck from './VersionCheck';
 import Api from './api/Api';
 import {
+  advanceKeyIndexes,
+  findLostLockups as findLostRestoreLockups,
+} from './blake2b/BackupRestore';
+import {
   blake2bForkHeight,
   networkKind,
   verifyChainIdentity,
@@ -56,6 +60,8 @@ import Database from './db/Database';
 import Redis from './db/Redis';
 import type ChainTip from './db/models/ChainTip';
 import ChainTipRepository from './db/repositories/ChainTipRepository';
+import KeyRepository from './db/repositories/KeyRepository';
+import KnownTransactionRepository from './db/repositories/KnownTransactionRepository';
 import ReferralRepository from './db/repositories/ReferralRepository';
 import GrpcServer from './grpc/GrpcServer';
 import GrpcService from './grpc/GrpcService';
@@ -347,9 +353,21 @@ class Boltz {
       await this.db.init();
       await this.redis?.connect();
 
+      // The second reviewer's finding B: after a restore, before any key is used
+      await advanceKeyIndexes(
+        this.logger,
+        this.config.datadir,
+        this.config.restoredFromBackup,
+        this.config.restoreKeyIndexMargin,
+        KeyRepository.advanceHighestUsedIndex,
+      );
+
       // SwapSha D40: the provider wallets on the nodes come from seed.dat.
       // Before the wallet manager, which reads their balances.
       await this.ensureSeedWallets();
+
+      // The second reviewer's finding B: the wallets' sends the database lost
+      await this.findLostLockups();
 
       // To initialize the key provider before starting the sidecar
       await this.walletManager.init(this.config.currencies);
@@ -758,6 +776,23 @@ class Boltz {
         )}\n`,
       );
     }
+  };
+
+  private findLostLockups = async () => {
+    const nodes = new Map<string, ChainClient>();
+    for (const [symbol, currency] of this.currencies) {
+      if (currency.chainClient instanceof ChainClient) {
+        nodes.set(symbol, currency.chainClient);
+      }
+    }
+
+    await findLostRestoreLockups(
+      this.logger,
+      this.config.datadir,
+      this.config.restoredFromBackup,
+      nodes,
+      KnownTransactionRepository.getIds,
+    );
   };
 
   private connectChainClient = async (client: IChainClient) => {
