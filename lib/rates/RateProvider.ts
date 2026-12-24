@@ -17,6 +17,7 @@ import {
   marketRateDefaults,
   readPauseFile,
 } from '../blake2b/MarketRate';
+import { setOpenLockupCap } from '../blake2b/OpenLockups';
 import { parseSocks, torGetJson } from '../blake2b/TorHttp';
 import ArkClient from '../chain/ArkClient';
 import {
@@ -129,6 +130,12 @@ class RateProvider {
   public init = async (pairs: PairConfig[]): Promise<void> => {
     pairs.forEach((pair) => {
       this.pairConfigs.set(getPairId(pair), pair);
+      // Review finding G (Dec 23): unclaimed lockups held at once may not
+      // pass the operator's largest chain swap
+      setOpenLockupCap(
+        getPairId(pair),
+        pair.chainSwap?.maxSwapAmount || pair.maxSwapAmount,
+      );
     });
 
     let marketPair: PairConfig | undefined;

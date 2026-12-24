@@ -35,6 +35,14 @@ import { checkPreimageHashLength, errorsNotToLog } from '../api/Utils';
 import { chainPaceReason, staleChainReason } from '../blake2b/ChainPace';
 import { type CoinCheckState, CoinChecks } from '../blake2b/CoinCheck';
 import { checkSwapsAllowed, swapsStatus } from '../blake2b/MainnetLock';
+import {
+  LOCKED_STATUSES,
+  PAID_STATUSES,
+  heldSize,
+  openLockupCap,
+  openLockupReason,
+  swapSize,
+} from '../blake2b/OpenLockups';
 import { isReplayPair } from '../blake2b/ReplayGuard';
 import type { Timeouts as ArkTimeouts } from '../chain/ArkClient';
 import type ArkClient from '../chain/ArkClient';
@@ -2527,6 +2535,41 @@ class Service {
         sendingCurrency.symbol,
         args.serverLockAmount,
       );
+
+      // Review finding G (Dec 23): SwapSha's unclaimed lockups in this
+      // direction, and the swaps already paid, may not pass the operator's
+      // largest swap. Unpaid swaps do not count, so making swaps without
+      // paying cannot hold the others up.
+      if (isReplayPair(sending, receiving)) {
+        const pairId = getPairId({ base, quote });
+        const held = heldSize(
+          await ChainSwapRepository.getChainSwaps({
+            pair: pairId,
+            orderSide: side,
+            status: [...LOCKED_STATUSES, ...PAID_STATUSES],
+          }),
+        );
+        const tooMuch = openLockupReason(
+          openLockupCap(pairId),
+          held,
+          swapSize({
+            pair: pairId,
+            sendingData: {
+              symbol: sending,
+              expectedAmount: args.serverLockAmount,
+            },
+            receivingData: {
+              symbol: receiving,
+              expectedAmount: args.userLockAmount,
+            },
+          }),
+          sending,
+          'create',
+        );
+        if (tooMuch !== undefined) {
+          throw new Error(tooMuch);
+        }
+      }
     }
 
     const id = generateSwapId(SwapVersion.Taproot);

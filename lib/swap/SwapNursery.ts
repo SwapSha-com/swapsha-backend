@@ -47,6 +47,14 @@ import {
   storedReason,
 } from '../blake2b/LockupChecks';
 import {
+  LOCKED_STATUSES,
+  heldSize,
+  openLockupCap,
+  openLockupReason,
+  swapSize,
+  timeoutGapReason,
+} from '../blake2b/OpenLockups';
+import {
   MIN_BLOCKS_LEFT_TO_LOCK,
   checkLockupReplay,
   isReplayPair,
@@ -97,7 +105,7 @@ import type LockupTransactionTracker from '../rates/LockupTransactionTracker';
 import type RateProvider from '../rates/RateProvider';
 import SignerControlRegistry from '../service/SignerControlRegistry';
 import { disabledSignerMessage } from '../service/SignerControlUtils';
-import type TimeoutDeltaProvider from '../service/TimeoutDeltaProvider';
+import TimeoutDeltaProvider from '../service/TimeoutDeltaProvider';
 import type ChainSwapSigner from '../service/cooperative/ChainSwapSigner';
 import type DeferredClaimer from '../service/cooperative/DeferredClaimer';
 import type Sidecar from '../sidecar/Sidecar';
@@ -1656,6 +1664,53 @@ class SwapNursery extends TypedEventEmitter<SwapNurseryEvents> {
           `Refusing to lock for Chain Swap ${swap.id}: ${pace}`,
         );
         await this.lockupFailed(swap, storedReason(pace));
+        return;
+      }
+
+      // Review finding G (Dec 23), first guard: the user's leg must still
+      // outlast SwapSha's at the swing bounds, judged now and not only when
+      // the swap was made
+      const userHeight = (await subject.receiving.getBlockchainInfo()).blocks;
+      const gap = timeoutGapReason(
+        {
+          symbol: swap.sendingData.symbol,
+          pace: TimeoutDeltaProvider.pace(swap.sendingData.symbol),
+          blocksLeft: blocksLeft,
+        },
+        {
+          symbol: swap.receivingData.symbol,
+          pace: TimeoutDeltaProvider.pace(swap.receivingData.symbol),
+          blocksLeft: swap.receivingData.timeoutBlockHeight - userHeight,
+        },
+      );
+      if (gap !== undefined) {
+        this.logger.error(`Refusing to lock for Chain Swap ${swap.id}: ${gap}`);
+        await this.lockupFailed(swap, storedReason(gap));
+        return;
+      }
+
+      // Second guard: SwapSha's unclaimed lockups in this direction may not
+      // pass the operator's largest swap, counting this one
+      const held = heldSize(
+        await ChainSwapRepository.getChainSwaps({
+          pair: swap.pair,
+          orderSide: swap.orderSide,
+          status: LOCKED_STATUSES,
+        }),
+        swap.id,
+      );
+      const tooMuch = openLockupReason(
+        openLockupCap(swap.pair),
+        held,
+        swapSize(swap),
+        swap.sendingData.symbol,
+        'lock',
+      );
+      if (tooMuch !== undefined) {
+        this.logger.error(
+          `Refusing to lock for Chain Swap ${swap.id}: ${tooMuch}`,
+        );
+        await this.lockupFailed(swap, storedReason(tooMuch));
         return;
       }
     }
