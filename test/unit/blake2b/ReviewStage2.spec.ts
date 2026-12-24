@@ -8,6 +8,7 @@ import {
 import {
   MAX_VERDICTS_PER_CHAIN,
   classifyNearestFirst,
+  coinbaseHeight,
   flushVerdicts,
   rememberUnique,
   resetUniqueCache,
@@ -150,17 +151,28 @@ describe('L9: nothing falls back to a legacy signature', () => {
 describe('L6: a coinbase the other chain has too is not unique', () => {
   const TIP = 300;
   const HEIGHT = 250;
-  const own = {
-    symbol: 'SHA256',
-    getRawTransactionVerbose: async (txid: string) => ({
-      txid,
-      hex: '00',
-      confirmations: TIP - HEIGHT + 1,
-      vin: [{ coinbase: '03' }],
-    }),
-  } as unknown as IChainClient;
+  const ownWith = (coinbase: string) =>
+    ({
+      symbol: 'SHA256',
+      getRawTransactionVerbose: async (txid: string) => ({
+        txid,
+        hex: '00',
+        confirmations: TIP - HEIGHT + 1,
+        vin: [{ coinbase }],
+      }),
+    }) as unknown as IChainClient;
 
-  type Answer = { tx?: string; block?: string | string[] };
+  type Info = {
+    blocks: number;
+    headers?: number;
+    initialblockdownload?: boolean;
+  };
+  type Answer = {
+    tx?: string;
+    block?: string | string[];
+    info?: Info | string;
+    coinbase?: string;
+  };
   const NO_INDEX =
     'No such mempool transaction. Use -txindex or provide a block hash to enable blockchain transaction queries';
   const otherThat = (answer: Answer) => {
@@ -182,6 +194,10 @@ describe('L6: a coinbase the other chain has too is not unique', () => {
         if (typeof answer.block === 'string') throw new Error(answer.block);
         return { tx: answer.block };
       },
+      getBlockchainInfo: async () => {
+        if (typeof answer.info === 'string') throw new Error(answer.info);
+        return answer.info ?? { blocks: TIP, headers: TIP };
+      },
     } as unknown as IChainClient;
     return { client, asked };
   };
@@ -190,11 +206,17 @@ describe('L6: a coinbase the other chain has too is not unique', () => {
     const other = otherThat(answer);
     return {
       asked: other.asked,
-      verdict: classifyNearestFirst(own, 200, TIP, 'cb', {
-        isBlake2b: false,
-        other: other.client,
-        budget: new WalkBudget(),
-      }),
+      verdict: classifyNearestFirst(
+        ownWith(answer.coinbase ?? '03'),
+        200,
+        TIP,
+        'cb',
+        {
+          isBlake2b: false,
+          other: other.client,
+          budget: new WalkBudget(),
+        },
+      ),
     };
   };
 
@@ -248,5 +270,71 @@ describe('L6: a coinbase the other chain has too is not unique', () => {
     await expect(
       verdictWith({ tx: NO_INDEX, block: 'Work queue depth exceeded' }).verdict,
     ).rejects.toThrow('could not be asked (Work queue depth exceeded)');
+  });
+
+  // Third review, P1 (Dec 20)
+  test.each([
+    // 960,000 and what miners write after it
+    ['0300a60e04c1b2a369', 960_000],
+    ['0300a60e', 960_000],
+    // A number whose top bit is set takes a zero byte more
+    ['0300800000', 32_768],
+    ['01c800', undefined],
+    ['02c80000', 200],
+    ['51', 1],
+    ['60', 16],
+    // Not a height: cut short, empty, negative, another opcode
+    ['03', undefined],
+    ['', undefined],
+    ['0181', undefined],
+    ['00', undefined],
+    ['4c0300a60e', undefined],
+  ])('the height a coinbase carries: %s', (coinbase, height) => {
+    expect(
+      coinbaseHeight({ vin: [{ coinbase }] } as unknown as Parameters<
+        typeof coinbaseHeight
+      >[0]),
+    ).toEqual(height);
+  });
+
+  test('its own height goes before the one worked out from confirmations', async () => {
+    // 251, while the confirmations say 250: a block came in between
+    const same = verdictWith({
+      tx: NO_INDEX,
+      block: ['cb'],
+      coinbase: '02fb00',
+    });
+    await expect(same.verdict).resolves.toMatchObject({ verdict: 'shared' });
+    expect(same.asked).toEqual([HEIGHT + 1]);
+  });
+
+  // Third review, P2 (Dec 20)
+  describe('"not there" from a node that is catching up is not an answer', () => {
+    const ABSENT = 'No such mempool or blockchain transaction';
+
+    test.each([
+      [{ blocks: 100, headers: 100, initialblockdownload: true }, /still down/],
+      [{ blocks: 100, headers: 300 }, /at block 100 of 300/],
+      [{ blocks: HEIGHT - 1, headers: HEIGHT }, /at block 249 of 250/],
+      ['connect ECONNREFUSED', /ECONNREFUSED/],
+    ])('not proven: %j', async (info, why) => {
+      await expect(verdictWith({ tx: ABSENT, info }).verdict).rejects.toThrow(
+        why,
+      );
+      await expect(
+        verdictWith({ tx: NO_INDEX, block: 'too high', info }).verdict,
+      ).rejects.toThrow(why);
+    });
+
+    test.each([
+      // It has the block, or its chain ends below it
+      { blocks: HEIGHT, headers: 300 },
+      { blocks: 200, headers: 200 },
+      { blocks: 199, headers: 200 },
+    ])('unique: %j', async (info) => {
+      await expect(
+        verdictWith({ tx: ABSENT, info }).verdict,
+      ).resolves.toMatchObject({ verdict: 'unique' });
+    });
   });
 });

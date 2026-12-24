@@ -257,6 +257,27 @@ const isCoinbase = (tx: RawTransaction) =>
 // for "no such unspent output".
 const NO_RESULT_RPC = 'no result in RPC response';
 
+/**
+ * The height a coinbase carries itself (BIP34: the first push of its
+ * scriptSig, a little-endian number). Third review, P1 (Dec 20): worked out
+ * from its confirmations and a tip read earlier, the height is one too low
+ * when a block arrives in between, and the wrong block of the other chain
+ * is then asked for. Undefined when the script does not start with a height.
+ */
+export const coinbaseHeight = (tx: RawTransaction): number | undefined => {
+  const script = (tx.vin[0] as unknown as { coinbase?: string } | undefined)
+    ?.coinbase;
+  const bytes = Buffer.from(script ?? '', 'hex');
+  const length = bytes[0];
+  if (length === undefined) return undefined;
+  // OP_1 to OP_16, the first blocks of a test chain
+  if (length >= 0x51 && length <= 0x60) return length - 0x50;
+  if (length < 1 || length > 5 || bytes.length < 1 + length) return undefined;
+  // The top bit is the sign, and no height is negative
+  if ((bytes[length] & 0x80) !== 0) return undefined;
+  return bytes.readUIntLE(1, length);
+};
+
 /** The height of a confirmed transaction's block, from its confirmations */
 const heightOf = (tx: RawTransaction, tip: number): number | undefined =>
   tx.confirmations !== undefined && tx.confirmations > 0
@@ -997,6 +1018,10 @@ const lockOutpoints = async (
  *   or a chain not yet that high: unique. A block the node has pruned
  *   leaves the rule as it was before L6 (open, see REVIEW.md).
  * - Anything else (a timeout, a node restarting): the coin is not proven.
+ *
+ * Third review, P2 (Dec 20): "not there" from a node that is still catching
+ * up only means "not there yet". It counts once the node is past its first
+ * download and has the coinbase's block, or its chain does not go that far.
  */
 const TX_ABSENT =
   /No such mempool or blockchain transaction|No such transaction|Transaction not found/i;
@@ -1004,15 +1029,35 @@ const TX_NO_INDEX = /No such mempool transaction|Use -txindex/i;
 const HEIGHT_ABSENT = /Block height out of range/i;
 const BLOCK_PRUNED = /pruned data|Block not available|Block not found on disk/i;
 
+/** Why "not there" from `other` says nothing yet, or undefined if it counts */
+const notCaughtUp = async (
+  other: IChainClient,
+  height: number | undefined,
+): Promise<string | undefined> => {
+  const info = await other.getBlockchainInfo();
+  if (info.initialblockdownload) {
+    return `the ${other.symbol} node is still downloading its chain`;
+  }
+  const headers = info.headers ?? info.blocks;
+  const missing =
+    height === undefined
+      ? info.blocks < headers
+      : height > info.blocks && height <= headers;
+  return missing
+    ? `the ${other.symbol} node is at block ${info.blocks} of ${headers}`
+    : undefined;
+};
+
 const coinbaseAlsoThere = async (
   verdict: Verdict | undefined,
   tx: RawTransaction,
   other: IChainClient | undefined,
-  height?: number,
+  confirmedAt?: number,
 ): Promise<Verdict | undefined> => {
   if (verdict?.verdict !== 'unique' || other === undefined || !isCoinbase(tx)) {
     return verdict;
   }
+  const height = coinbaseHeight(tx) ?? confirmedAt;
   const shared: Verdict = {
     verdict: 'shared',
     reason: `coinbase ${tx.txid} exists on the ${other.symbol} chain too`,
@@ -1021,6 +1066,17 @@ const coinbaseAlsoThere = async (
     new UnprovableError(
       `whether coinbase ${tx.txid} exists on the ${other.symbol} chain too could not be asked (${errorText(error)})`,
     );
+
+  const absent = async (): Promise<Verdict> => {
+    let reason: string | undefined;
+    try {
+      reason = await notCaughtUp(other, height);
+    } catch (error) {
+      throw notAsked(error);
+    }
+    if (reason !== undefined) throw notAsked(reason);
+    return verdict;
+  };
 
   try {
     await other.getRawTransactionVerbose(tx.txid);
@@ -1034,13 +1090,12 @@ const coinbaseAlsoThere = async (
         return block.tx[0] === tx.txid ? shared : verdict;
       } catch (blockError) {
         const blockText = errorText(blockError);
-        if (HEIGHT_ABSENT.test(blockText) || BLOCK_PRUNED.test(blockText)) {
-          return verdict;
-        }
+        if (HEIGHT_ABSENT.test(blockText)) return await absent();
+        if (BLOCK_PRUNED.test(blockText)) return verdict;
         throw notAsked(blockError);
       }
     }
-    if (TX_ABSENT.test(text) || text === NO_RESULT_RPC) return verdict;
+    if (TX_ABSENT.test(text) || text === NO_RESULT_RPC) return await absent();
     throw notAsked(error);
   }
 };

@@ -25,6 +25,8 @@ const other = (opts: { known?: boolean; allowed?: boolean; reason?: string }) =>
     getRawTransactionVerbose: jest.fn(async () => {
       throw new Error('No such mempool or blockchain transaction');
     }),
+    // and it is caught up (third review, P2)
+    getBlockchainInfo: jest.fn(async () => ({ blocks: 1_000_000 })),
     testMempoolAccept: jest.fn(async () => [
       {
         txid: 'id',
@@ -496,6 +498,7 @@ describe('ReplayGuard (D18)', () => {
             getRawTransactionVerbose: jest.fn(async () => {
               throw new Error(NOT_FOUND);
             }),
+            getBlockchainInfo: jest.fn(async () => ({ blocks: 1_000_000 })),
             testMempoolAccept: jest.fn(async () => [
               { allowed: false, 'reject-reason': 'missing-inputs' },
             ]),

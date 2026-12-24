@@ -61,6 +61,7 @@ const own = (txs: Txs, gate?: () => Promise<void>) => {
 // The BLAKE2b chain has none of these transactions and accepts none
 const other = {
   symbol: 'BTC',
+  getBlockchainInfo: async () => ({ blocks: 1_000_000 }),
   getRawTransaction: async () => {
     throw new Error('No such mempool or blockchain transaction');
   },
